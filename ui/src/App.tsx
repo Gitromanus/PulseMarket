@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiClient } from "./api";
-import type { AppInfo, LogEvent, RunRow, Settings, Stats, SyncState, ThreadState } from "./types";
+import type { AppInfo, LogEvent, Settings, Stats, SyncState, ThreadState } from "./types";
 import WorkerPage from "./pages/WorkerPage";
 import SettingsPage from "./pages/SettingsPage";
 import ManualPage from "./pages/ManualPage";
@@ -62,7 +62,6 @@ export default function App() {
   const [logs, setLogs] = useState<LogEvent[]>([]);
   const [stats, setStats] = useState<Stats | null>(null);
   const [threads, setThreads] = useState<ThreadState[]>([]);
-  const [runs, setRuns] = useState<RunRow[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [sync, setSync] = useState<SyncState | null>(null);
   const [notice, setNotice] = useState("");
@@ -79,15 +78,13 @@ export default function App() {
     const api = apiRef.current;
     if (!api) return;
     try {
-      const [nextStats, state, nextRuns, nextSync] = await Promise.all([
+      const [nextStats, state, nextSync] = await Promise.all([
         api.get<Stats>("/api/stats"),
         api.get<{ state: string; threads: ThreadState[] }>("/api/run/state"),
-        api.get<{ items: RunRow[] }>("/api/runs?limit=200"),
         api.get<SyncState>("/api/sheets/status"),
       ]);
       setStats(nextStats);
       setThreads(state.threads);
-      setRuns(nextRuns.items);
       setSync(nextSync);
     } catch (error) {
       showNotice(`Нет связи с ядром: ${String(error)}`);
@@ -325,7 +322,6 @@ export default function App() {
               stats={stats}
               threads={threads}
               logs={logs}
-              runs={runs}
               running={Boolean(running)}
               onStart={() => call(() => apiRef.current!.post("/api/run/start", { threads: settings.general.threads }))}
               onStop={() => call(() => apiRef.current!.post("/api/run/stop"))}

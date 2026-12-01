@@ -8,6 +8,10 @@ from typing import Any
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field, model_validator
 
+from ..browser.profiles import ProfileStore
+from ..core import sku_usage
+from ..core.config import load_settings
+
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
 SKU_RE = re.compile(r"/product/[^/]*?(\d{6,})/")
@@ -54,13 +58,48 @@ def _clean(row: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in row.items() if key != "steps_json"}
 
 
+def _profile_warning(sku: str, target_runs: int) -> tuple[str | None, int, int]:
+    """Сколько профилей осталось для SKU и хватает ли их на прогоны."""
+    active_ids = {profile.id for profile in ProfileStore(load_settings()).list("active")}
+    used = set(sku_usage.summary().get(str(sku or ""), [])) & active_ids
+    free = max(0, len(active_ids) - len(used))
+    required = max(1, int(target_runs))
+    if required <= free:
+        return None, free, len(active_ids)
+    if not active_ids:
+        text = "Нет активных профилей: задание добавлено, но выполнить его нечем."
+    elif free == 0:
+        text = (
+            f"Для SKU {sku} не осталось свободных профилей "
+            f"(всего {len(active_ids)}, на этот SKU уже задействованы все). "
+            f"Задание добавлено, но прогоны встанут на паузу."
+        )
+    else:
+        text = (
+            f"Для SKU {sku} свободно только {free} из {len(active_ids)} профилей, "
+            f"а нужно прогонов: {required}. Задание добавлено, но лишние прогоны "
+            "встанут на паузу."
+        )
+    return text, free, len(active_ids)
+
+
 @router.get("")
 async def list_tasks(request: Request, limit: int = 300, offset: int = 0, search: str = "") -> dict:
     db = request.app.state.db
     limit = max(1, min(limit, 1000))
     items = await db.list_tasks(limit, max(0, offset), search.strip())
+    active_ids = {profile.id for profile in ProfileStore(load_settings()).list("active")}
+    usage = sku_usage.summary()
+    clean: list[dict[str, Any]] = []
+    for item in items:
+        row = _clean(item)
+        used = set(usage.get(str(row.get("sku") or ""), [])) & active_ids
+        row["sku_profiles_done"] = len(used)
+        row["sku_profiles_total"] = len(active_ids)
+        row["sku_profiles_left"] = max(0, len(active_ids) - len(used))
+        clean.append(row)
     return {
-        "items": [_clean(item) for item in items],
+        "items": clean,
         "counts": await db.counts(),
         "progress": await db.progress(),
     }
@@ -73,11 +112,23 @@ async def create_task(payload: TaskPayload, request: Request) -> dict:
         task = await db.create_task(**payload.model_dump())
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)}
+    warning, free, total = _profile_warning(str(task["sku"]), int(task["target_runs"]))
+    if warning:
+        await request.app.state.bus.log(None, warning, "warn")
     await request.app.state.bus.log(
         None, f"Добавлено задание #{task['id']}: {task['query']} ({task['sku']})"
     )
     await request.app.state.bus.publish("tasks_changed", {"action": "create", "id": task["id"]})
-    return {"ok": True, "task": _clean(task)}
+    result = {
+        "ok": True,
+        "task": _clean(task),
+        "profiles_free": free,
+        "profiles_total": total,
+        "profiles_required": int(task["target_runs"]),
+    }
+    if warning:
+        result["warning"] = warning
+    return result
 
 
 @router.put("/{task_id}")
@@ -91,9 +142,27 @@ async def update_task(task_id: int, payload: TaskPatch, request: Request) -> dic
     task = await db.update_task(task_id, values)
     if task is None:
         return {"ok": False, "error": "Задание не найдено"}
+    warning = None
+    free = total = 0
+    if "target_runs" in values or "sku" in values:
+        warning, free, total = _profile_warning(
+            str(task["sku"]), int(task["target_runs"])
+        )
+        if warning:
+            await request.app.state.bus.log(None, warning, "warn")
     await request.app.state.bus.log(None, f"Изменено задание #{task_id}: {task['query']}")
     await request.app.state.bus.publish("tasks_changed", {"action": "update", "id": task_id})
-    return {"ok": True, "task": _clean(task)}
+    result = {"ok": True, "task": _clean(task)}
+    if warning:
+        result.update(
+            {
+                "warning": warning,
+                "profiles_free": free,
+                "profiles_total": total,
+                "profiles_required": int(task["target_runs"]),
+            }
+        )
+    return result
 
 
 @router.delete("/{task_id}")
@@ -136,8 +205,11 @@ async def resume_queue(request: Request) -> dict:
 async def requeue_task(task_id: int, request: Request) -> dict:
     if request.app.state.sup.state != "idle":
         return {"ok": False, "error": "Сначала остановите прогон"}
+    task = await request.app.state.db.get_task(task_id)
     if not await request.app.state.db.requeue_task(task_id):
         return {"ok": False, "error": "Задание не найдено"}
+    if task:
+        sku_usage.reset_sku(str(task.get("sku") or ""))
     await request.app.state.bus.log(None, f"Задание #{task_id} возвращено в очередь")
     await request.app.state.bus.publish("tasks_changed", {"action": "requeue", "id": task_id})
     return {"ok": True}
@@ -148,7 +220,16 @@ async def resume_task(task_id: int, request: Request) -> dict:
     """Возвращает задание в очередь, сохраняя уже выполненные прогоны."""
     if request.app.state.sup.state != "idle":
         return {"ok": False, "error": "Сначала остановите прогон"}
-    if not await request.app.state.db.resume_task(task_id):
+    sup = request.app.state.sup
+    active_owners = {
+        f"thread-{thread_id}"
+        for thread_id, state in sup.threads.items()
+        if state.get("task_id") == task_id
+        and state.get("status") in ("running", "waiting")
+    }
+    if not await request.app.state.db.resume_task(
+        task_id, keep_owners=active_owners
+    ):
         return {"ok": False, "error": "Задание не найдено"}
     await request.app.state.bus.log(
         None, f"Задание #{task_id} продолжит с текущего прогресса"

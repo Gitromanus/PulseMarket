@@ -79,11 +79,12 @@ class BrowserProvider(Protocol):
 
 ### Что реализовано (M2)
 
-- `app/browser/providers.py` — `VanillaProvider` (persistent context, локаль, **системный часовой пояс по умолчанию**, прокси, `--disable-blink-features=AutomationControlled`, `ignore_default_args=["--enable-automation"]`, **нативный UA и Google Chrome через `channel=auto`**), `CdpProvider` (`connect_over_cdp`, не закрывает чужой браузер), `CamoufoxProvider` (явная ошибка «не подключён»). Опционально `PF_ENGINE=patchright` — движок без CDP-следов.
+- `app/browser/fingerprints.py` — стабильный device-отпечаток профиля: экран/viewport/DPR, ядра/память, WebGL vendor/renderer и индивидуальный seed для canvas/audio/шрифтового шума. Хранится в `fingerprints.json`, переживает перезапуски. Аудит: `GET /api/browser/fingerprints`.
+- `app/browser/providers.py` — `VanillaProvider` (persistent context, локаль, **часовой пояс от города прокси** (LTESpace city → IANA), прокси, WebRTC только через прокси, `--disable-blink-features=AutomationControlled`, `ignore_default_args=["--enable-automation"]`, **нативный UA и Google Chrome через `channel=auto`**). Отпечаток внедряется init-скриптом контекста (`add_init_script`) + CDP-эмуляцией ядер/памяти: patchright принимает `Page.addScriptToEvaluateOnNewDocument`, но в main world его не отдаёт; `page.evaluate` выполняется в изолированном мире. `CdpProvider` (`connect_over_cdp`, не закрывает чужой браузер), `CamoufoxProvider` (явная ошибка «не подключён»). `PF_ENGINE=patchright` — движок без CDP-следов.
 - `app/browser/profiles.py` — `active`/`done`/`noauth`, выбор по проценту из настроек, эфемерные профили `auto-ММДД-ЧЧММСС-xxxxxx`, учёт занятых папок.
 - `app/browser/proxies.py` — разбор `socks5://user:pass@host:port`, выдача/возврат, счётчик невалидных строк.
 - `app/browser/session.py` — `refresh_window()`, `set_visible()`, фактическое состояние окна из Win32.
-- Проверка: `POST /api/browser/check`, `GET /api/browser/status`, тест `tests/test_browser.py`.
+- Проверка: `POST /api/browser/check`, `GET /api/browser/status`, `GET /api/browser/fingerprints`, тест `tests/test_browser.py`.
 
 ## 5. Контракт UI ↔ движок
 
@@ -158,7 +159,7 @@ Playwright не умеет встраивать Chromium в Electron. Рабоч
 ## 8.1 Сценарий Ozon (M3)
 
 - **Селекторы:** `app/flows/selectors/ozon.json` + `SelectorRegistry` с порядком вариантов (widget → css → aria → текст). Ненайденный обязательный элемент = `selector_not_found` с ключом и списком попыток, а не пустой результат.
-- **Позиция:** выдача листается через `&page=N` (кнопки «Дальше» в DOM нет), карточки собираются накопительно при скролле, потому что `tileGridDesktop` виртуализирован. Позиция = сумма карточек предыдущих страниц + индекс на текущей. Защита от зацикливания: если набор SKU повторился, пагинация считается законченной.
+- **Позиция:** первую порцию выдача отдаёт обычным скроллом, а дальше Ozon зависает на спиннере. Следующие страницы берём через API бесконечного скролла (`/api/entrypoint-api.bx/page/json/v2?url=…`): URL с `page`, `paginator_token` и `search_page_state` берётся из `data-state` пагинатора, а заголовки `x-o3-*` — из `window.__NUXT__.state.o3Params` (иначе API отвечает 403 incident). Из `widgetStates` разбираются `tileGridDesktop`/`searchResultsV2` items и следующий `nextPage`. Позиция = сумма карточек предыдущих страниц + индекс на текущей. Защита от зацикливания: повторные URL и три страницы без прироста карточек останавливают обход.
 - **Карточка:** открывается кликом по ссылке найденного SKU (fallback — прямой URL). Действия: фото, описание, отзывы (тайминг из настроек), лайк отзыва, избранное (в Ozon это `webAddToFavorite`), сравнение, «Смотрите также», «Другие продавцы», корзина. Необязательные шаги при отсутствии элемента логируют `warn` и продолжают; ключевые — падают.
 - **Тайминг:** целевое время карточки берётся из `card_time_sec`, действия «съедают» его часть, остаток добивается чтением. Никаких фиксированных `sleep(300)`.
 - **Ошибки и артефакты:** коды `ozon_blocked`, `search_empty`, `position_not_found`, `selector_not_found`, `ozon_crash`; при любой ошибке сохраняются `page.png`, `page.html`, `url.txt` в `%APPDATA%\pf-automation\artifacts`.

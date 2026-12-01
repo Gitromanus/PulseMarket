@@ -14,10 +14,11 @@ from typing import Any
 
 from ..browser.profiles import Profile, ProfileStore
 from ..browser.providers import BrowserProvider, build_provider
-from ..browser.proxies import Proxy, parse_proxy
+from ..browser.proxies import Proxy, ProxyAssignments, ProxyPool, parse_proxy
 from ..browser.session import BrowserSession
 from ..core.config import AppSettings
 from ..core.events import EventBus
+from ..integrations.ltespace import timezone_for_proxy
 
 DEFAULT_URL = "https://www.ozon.ru/cart"
 
@@ -64,6 +65,14 @@ class ManualManager:
             return Profile(folder=folder, kind="manual", id=folder.name)
         return ProfileStore(settings).create_ephemeral()
 
+    def _settings_proxy(self, settings: AppSettings, profile: Profile) -> Proxy | None:
+        """Прокси из настроек: закреплённый за профилем или первый в списке."""
+        pool = ProxyPool(settings.general.proxies_file or None)
+        if not pool.size:
+            return None
+        pinned = ProxyAssignments().get(profile.id)
+        return pool.find(pinned) or pool.items[0]
+
     async def start(
         self,
         settings: AppSettings,
@@ -78,10 +87,16 @@ class ManualManager:
         except (FileNotFoundError, RuntimeError) as exc:
             return {"ok": False, "error": str(exc)}
 
-        proxy = parse_proxy(proxy_raw) if proxy_raw else None
+        proxy = (
+            parse_proxy(proxy_raw)
+            if proxy_raw
+            else self._settings_proxy(settings, profile)
+        )
         provider = build_provider(settings.browser)
         try:
-            session = await provider.open(profile, proxy)
+            session = await provider.open(
+                profile, proxy, timezone=timezone_for_proxy(proxy)
+            )
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:400]}
 
@@ -117,7 +132,13 @@ class ManualManager:
             return {"ok": False, "error": "Сессия не найдена"}
         changed = item.session.set_visible(visible)
         if not changed:
-            return {"ok": False, "error": "Окно недоступно: headless или CDP-провайдер"}
+            return {
+                "ok": False,
+                "error": (
+                    "Окно браузера не найдено. Если включён headless, отключите "
+                    "«Без окна (headless)» и откройте сессию заново"
+                ),
+            }
         await self.bus.log(None, f"Ручной режим: окно {item.profile.label} — {'показано' if visible else 'скрыто'}")
         return {"ok": True, "item": self._info(item)}
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import re
+import shutil
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -106,10 +107,18 @@ class ProfileStore:
         return created
 
     def acquire(
-        self, use_profile_pct: int, allow_ephemeral: bool = True
+        self,
+        use_profile_pct: int,
+        allow_ephemeral: bool = True,
+        exclude: set[str] | None = None,
     ) -> tuple[Profile | None, bool]:
-        """Возвращает (профиль, был ли использован готовый аккаунт)."""
+        """Возвращает (профиль, был ли использован готовый аккаунт).
+
+        ``exclude`` — id профилей, уже отработавших текущий SKU: они не берутся,
+        даже если свободны.
+        """
         active = self.list("active")
+        blocked = exclude or set()
         if random.randint(1, 100) <= use_profile_pct:
             total = len(active)
             # Круговой обход: каждый следующий прогон берёт следующий свободный
@@ -117,6 +126,8 @@ class ProfileStore:
             for step in range(total):
                 index = (self._cursor + step) % total
                 chosen = active[index]
+                if chosen.id in blocked:
+                    continue
                 if str(chosen.folder) in self._busy:
                     continue
                 self._cursor = (index + 1) % total
@@ -132,6 +143,17 @@ class ProfileStore:
     def release(self, profile: Profile | None) -> None:
         if profile is not None:
             self._busy.discard(str(profile.folder))
+
+    def delete_active(self, profile_id: str) -> Profile | None:
+        """Удаляет профиль из «Активных» вместе с папкой (куки и кэш)."""
+        for profile in self.list("active"):
+            if profile.id != profile_id:
+                continue
+            if str(profile.folder) in self._busy:
+                raise RuntimeError("Профиль занят потоком")
+            shutil.rmtree(profile.folder)
+            return profile
+        return None
 
     def state(self) -> dict:
         active = self.list("active")

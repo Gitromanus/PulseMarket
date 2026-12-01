@@ -44,6 +44,18 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE INDEX IF NOT EXISTS idx_tasks_queue ON tasks(status, priority DESC, id);
 CREATE INDEX IF NOT EXISTS idx_tasks_sheet ON tasks(sheet_id);
 
+-- Несколько потоков могут одновременно выполнять одно задание:
+-- каждая строка — отдельный активный прогон с номером и своим lease.
+CREATE TABLE IF NOT EXISTS task_claims (
+  task_id     INTEGER NOT NULL,
+  owner       TEXT NOT NULL,
+  run_no      INTEGER NOT NULL DEFAULT 1,
+  started_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  lease_until TEXT NOT NULL,
+  PRIMARY KEY (task_id, owner)
+);
+CREATE INDEX IF NOT EXISTS idx_task_claims_task ON task_claims(task_id);
+
 CREATE TABLE IF NOT EXISTS profiles (
   id            INTEGER PRIMARY KEY,
   account_id    TEXT UNIQUE,
@@ -98,43 +110,6 @@ CREATE TABLE IF NOT EXISTS sheet_state (
 );
 """
 
-CLAIM_SQL = """
-UPDATE tasks
-   SET status = 'claimed',
-       claim_owner = :owner,
-       claim_at = datetime('now'),
-       lease_until = datetime('now', :lease),
-       updated_at = datetime('now')
- WHERE id = (
-   SELECT id FROM tasks
-    WHERE status = 'pending'
-      AND done_runs < target_runs
-    ORDER BY priority DESC, updated_at ASC, id
-    LIMIT 1
- )
-   AND status = 'pending'
-RETURNING *;
-"""
-
-COMPLETE_SQL = """
-UPDATE tasks
-   SET done_runs = done_runs + 1,
-       cart_adds = cart_adds + :cart,
-       likes = likes + :likes,
-       position = :position,
-       start_position = COALESCE(start_position, :position),
-       status = CASE WHEN done_runs + 1 >= target_runs THEN 'done' ELSE 'pending' END,
-       attempts = 0,
-       claim_owner = NULL,
-       claim_at = NULL,
-       lease_until = NULL,
-       last_error = NULL,
-       updated_at = datetime('now')
- WHERE id = :id
-RETURNING *;
-"""
-
-
 class Database:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or (app_data_dir() / "app.db")
@@ -188,26 +163,102 @@ class Database:
         return [dict(row) for row in rows]
 
     async def claim_task(self, owner: str, lease_minutes: int = 15) -> dict[str, Any] | None:
+        """Берёт следующий прогон задания; одно задание может взять N потоков."""
+        lease = f"+{max(1, int(lease_minutes))} minutes"
         async with self._lock:
             await self.conn.execute("BEGIN IMMEDIATE")
             try:
+                # Просроченные прогоны освобождаем: иначе мёртвый поток
+                # навсегда занимал бы слот задания.
+                await self.conn.execute(
+                    "DELETE FROM task_claims WHERE lease_until < datetime('now')"
+                )
+                await self.conn.execute(
+                    """
+                    UPDATE tasks
+                       SET status = 'pending', claim_owner = NULL, claim_at = NULL,
+                           lease_until = NULL, updated_at = datetime('now')
+                     WHERE status IN ('claimed', 'running')
+                       AND NOT EXISTS (
+                         SELECT 1 FROM task_claims c WHERE c.task_id = tasks.id
+                       )
+                    """
+                )
                 cur = await self.conn.execute(
-                    CLAIM_SQL, {"owner": owner, "lease": f"+{lease_minutes} minutes"}
+                    """
+                    SELECT t.*,
+                           t.done_runs + (
+                             SELECT COUNT(*) FROM task_claims c WHERE c.task_id = t.id
+                           ) + 1 AS run_no
+                      FROM tasks t
+                     WHERE t.status IN ('pending', 'claimed', 'running')
+                       AND t.done_runs + (
+                             SELECT COUNT(*) FROM task_claims c WHERE c.task_id = t.id
+                           ) < t.target_runs
+                       AND NOT EXISTS (
+                             SELECT 1 FROM task_claims c
+                              WHERE c.task_id = t.id AND c.owner = :owner
+                           )
+                     ORDER BY t.priority DESC, t.updated_at ASC, t.id
+                     LIMIT 1
+                    """,
+                    {"owner": owner},
                 )
                 row = await cur.fetchone()
+                if row is None:
+                    await self.conn.commit()
+                    return None
+                task = dict(row)
+                run_no = int(task.pop("run_no") or 1)
+                await self.conn.execute(
+                    """
+                    INSERT INTO task_claims (task_id, owner, run_no, lease_until)
+                    VALUES (:task_id, :owner, :run_no, datetime('now', :lease))
+                    """,
+                    {
+                        "task_id": task["id"],
+                        "owner": owner,
+                        "run_no": run_no,
+                        "lease": lease,
+                    },
+                )
+                await self.conn.execute(
+                    """
+                    UPDATE tasks
+                       SET status = 'claimed',
+                           claim_owner = :owner,
+                           claim_at = datetime('now'),
+                           lease_until = datetime('now', :lease),
+                           updated_at = datetime('now')
+                     WHERE id = :task_id
+                    """,
+                    {"task_id": task["id"], "owner": owner, "lease": lease},
+                )
                 await self.conn.commit()
             except Exception:
                 await self.conn.rollback()
                 raise
-        return dict(row) if row else None
+        task["run_no"] = run_no
+        return task
 
-    async def release_task(self, task_id: int) -> None:
-        """Мягкое освобождение (остановка потока): задание снова в очереди."""
+    async def release_task(self, task_id: int, owner: str | None = None) -> None:
+        """Мягкое освобождение одного прогона (остановка потока)."""
         async with self._lock:
+            if owner:
+                await self.conn.execute(
+                    "DELETE FROM task_claims WHERE task_id = ? AND owner = ?",
+                    (task_id, owner),
+                )
             await self.conn.execute(
                 """
                 UPDATE tasks
-                   SET status = 'pending',
+                   SET status = CASE
+                         WHEN done_runs >= target_runs THEN 'done'
+                         WHEN EXISTS (
+                           SELECT 1 FROM task_claims c WHERE c.task_id = tasks.id
+                         ) THEN 'claimed'
+                         ELSE 'pending'
+                       END,
                        claim_owner = NULL,
                        claim_at = NULL,
                        lease_until = NULL,
@@ -218,14 +269,24 @@ class Database:
             )
             await self.conn.commit()
 
-    async def release_after_captcha(self, task_id: int) -> None:
+    async def release_after_captcha(self, task_id: int, owner: str | None = None) -> None:
         """Капча — проблема IP, а не задания: возвращаем в очередь без штрафа."""
         async with self._lock:
+            if owner:
+                await self.conn.execute(
+                    "DELETE FROM task_claims WHERE task_id = ? AND owner = ?",
+                    (task_id, owner),
+                )
             await self.conn.execute(
                 """
                 UPDATE tasks
-                   SET status = CASE WHEN done_runs >= target_runs THEN 'done'
-                                     ELSE 'pending' END,
+                   SET status = CASE
+                         WHEN done_runs >= target_runs THEN 'done'
+                         WHEN EXISTS (
+                           SELECT 1 FROM task_claims c WHERE c.task_id = tasks.id
+                         ) THEN 'claimed'
+                         ELSE 'pending'
+                       END,
                        attempts = 0,
                        claim_owner = NULL,
                        claim_at = NULL,
@@ -237,14 +298,28 @@ class Database:
             )
             await self.conn.commit()
 
-    async def fail_task(self, task_id: int, error: str) -> None:
-        """Сбой выполнения: attempts растёт, после 3 сбоев задание уходит в error."""
+    async def fail_task(self, task_id: int, owner: str | None = None, error: str = "") -> None:
+        """Сбой одного прогона: attempts растёт, после 3 сбоев задание уходит в error."""
         async with self._lock:
+            if owner:
+                await self.conn.execute(
+                    "DELETE FROM task_claims WHERE task_id = ? AND owner = ?",
+                    (task_id, owner),
+                )
             await self.conn.execute(
                 """
                 UPDATE tasks
                    SET attempts = attempts + 1,
-                       status = CASE WHEN attempts + 1 >= 3 THEN 'error' ELSE 'pending' END,
+                       status = CASE
+                         WHEN done_runs >= target_runs THEN 'done'
+                         WHEN attempts + 1 >= 3 AND NOT EXISTS (
+                           SELECT 1 FROM task_claims c WHERE c.task_id = tasks.id
+                         ) THEN 'error'
+                         WHEN EXISTS (
+                           SELECT 1 FROM task_claims c WHERE c.task_id = tasks.id
+                         ) THEN 'claimed'
+                         ELSE 'pending'
+                       END,
                        last_error = :error,
                        claim_owner = NULL,
                        claim_at = NULL,
@@ -273,6 +348,9 @@ class Database:
         """
         async with self._lock:
             await self.conn.execute(
+                "DELETE FROM task_claims WHERE task_id = ?", (task_id,)
+            )
+            await self.conn.execute(
                 """
                 UPDATE tasks
                    SET status = 'error',
@@ -289,13 +367,47 @@ class Database:
             await self.conn.commit()
 
     async def complete_task(
-        self, task_id: int, position: int | None, cart: int, likes: int
+        self,
+        task_id: int,
+        position: int | None,
+        cart: int,
+        likes: int,
+        owner: str | None = None,
     ) -> dict[str, Any] | None:
         async with self._lock:
-            cur = await self.conn.execute(
-                COMPLETE_SQL,
+            if owner:
+                await self.conn.execute(
+                    "DELETE FROM task_claims WHERE task_id = ? AND owner = ?",
+                    (task_id, owner),
+                )
+            await self.conn.execute(
+                """
+                UPDATE tasks
+                   SET done_runs = done_runs + 1,
+                       cart_adds = cart_adds + :cart,
+                       likes = likes + :likes,
+                       position = :position,
+                       start_position = COALESCE(start_position, :position),
+                       status = CASE
+                         WHEN done_runs + 1 >= target_runs THEN 'done'
+                         WHEN status = 'paused' THEN 'paused'
+                         WHEN EXISTS (
+                           SELECT 1 FROM task_claims c WHERE c.task_id = tasks.id
+                         ) THEN 'claimed'
+                         ELSE 'pending'
+                       END,
+                       attempts = 0,
+                       claim_owner = NULL,
+                       claim_at = NULL,
+                       lease_until = NULL,
+                       last_error = NULL,
+                       operator_note = NULL,
+                       updated_at = datetime('now')
+                 WHERE id = :id
+                """,
                 {"id": task_id, "position": position, "cart": cart, "likes": likes},
             )
+            cur = await self.conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
             row = await cur.fetchone()
             await self.conn.commit()
         return dict(row) if row else None
@@ -303,34 +415,72 @@ class Database:
     async def release_expired(self) -> int:
         async with self._lock:
             cur = await self.conn.execute(
+                "DELETE FROM task_claims WHERE lease_until < datetime('now')"
+            )
+            released = cur.rowcount or 0
+            await self.conn.execute(
                 """
                 UPDATE tasks
-                   SET status = 'pending', claim_owner = NULL, claim_at = NULL,
+                   SET status = CASE
+                         WHEN done_runs >= target_runs THEN 'done'
+                         ELSE 'pending'
+                       END,
+                       claim_owner = NULL, claim_at = NULL,
                        lease_until = NULL, updated_at = datetime('now')
                  WHERE status IN ('claimed', 'running')
-                   AND lease_until < datetime('now')
+                   AND NOT EXISTS (
+                     SELECT 1 FROM task_claims c WHERE c.task_id = tasks.id
+                   )
                 """
             )
             await self.conn.commit()
-            return cur.rowcount or 0
+            return released
 
     async def reset_stale_claims(self) -> int:
         """После жёсткого завершения процесса все claim'ы заведомо мертвы."""
         async with self._lock:
-            cur = await self.conn.execute(
+            cur = await self.conn.execute("DELETE FROM task_claims")
+            released = cur.rowcount or 0
+            await self.conn.execute(
                 """
                 UPDATE tasks
-                   SET status = 'pending', claim_owner = NULL, claim_at = NULL,
+                   SET status = CASE
+                         WHEN done_runs >= target_runs THEN 'done'
+                         ELSE 'pending'
+                       END,
+                       claim_owner = NULL, claim_at = NULL,
                        lease_until = NULL, updated_at = datetime('now')
                  WHERE status IN ('claimed', 'running')
                 """
             )
             await self.conn.commit()
-            return cur.rowcount or 0
+            return released
 
     async def count_pending(self) -> int:
         cur = await self.conn.execute(
-            "SELECT COUNT(*) AS c FROM tasks WHERE status = 'pending' AND done_runs < target_runs"
+            """
+            SELECT COUNT(*) AS c FROM tasks t
+             WHERE t.status IN ('pending', 'claimed', 'running')
+               AND t.done_runs + (
+                     SELECT COUNT(*) FROM task_claims c WHERE c.task_id = t.id
+                   ) < t.target_runs
+            """
+        )
+        row = await cur.fetchone()
+        return int(row["c"]) if row else 0
+
+    async def count_available_runs(self) -> int:
+        """Сколько прогонов ещё можно взять (target - done - активные claim'ы)."""
+        cur = await self.conn.execute(
+            """
+            SELECT COALESCE(SUM(
+                     MAX(t.target_runs - t.done_runs - (
+                       SELECT COUNT(*) FROM task_claims c WHERE c.task_id = t.id
+                     ), 0)
+                   ), 0) AS c
+              FROM tasks t
+             WHERE t.status IN ('pending', 'claimed', 'running')
+            """
         )
         row = await cur.fetchone()
         return int(row["c"]) if row else 0
@@ -352,7 +502,11 @@ class Database:
         cur = await self.conn.execute(
             """
             SELECT
-              SUM(CASE WHEN status = 'pending' AND done_runs < target_runs THEN 1 ELSE 0 END) AS pending,
+              SUM(CASE WHEN status IN ('pending', 'claimed', 'running')
+                        AND done_runs + (
+                          SELECT COUNT(*) FROM task_claims c
+                           WHERE c.task_id = tasks.id
+                        ) < target_runs THEN 1 ELSE 0 END) AS pending,
               SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done,
               SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS errors,
               SUM(CASE WHEN status = 'paused' THEN 1 ELSE 0 END) AS paused,
@@ -469,8 +623,14 @@ class Database:
                r.liked       AS last_liked,
                r.finished_at AS last_finished,
                r.error_msg   AS last_error_msg,
+               (SELECT r2.position FROM runs r2
+                 WHERE r2.task_id = t.id AND r2.position IS NOT NULL
+                 ORDER BY r2.id DESC LIMIT 1 OFFSET 1) AS prev_position,
                (SELECT COUNT(*) FROM runs WHERE task_id = t.id AND result = 'ok')    AS ok_runs,
-               (SELECT COUNT(*) FROM runs WHERE task_id = t.id AND result = 'error') AS error_runs
+               (SELECT COUNT(*) FROM runs WHERE task_id = t.id AND result = 'error') AS error_runs,
+               (SELECT COUNT(*) FROM task_claims c WHERE c.task_id = t.id) AS active_claims,
+               (SELECT GROUP_CONCAT(c.run_no, ',') FROM task_claims c
+                 WHERE c.task_id = t.id) AS active_run_nos
           FROM tasks t
           LEFT JOIN runs r ON r.id = (SELECT MAX(id) FROM runs WHERE task_id = t.id)
     """
@@ -573,6 +733,9 @@ class Database:
                    SET status = CASE
                          WHEN status = 'paused' THEN 'paused'
                          WHEN done_runs >= target_runs THEN 'done'
+                         WHEN EXISTS (
+                           SELECT 1 FROM task_claims c WHERE c.task_id = tasks.id
+                         ) THEN 'claimed'
                          ELSE 'pending'
                        END
                  WHERE id = ?
@@ -592,11 +755,15 @@ class Database:
 
     async def requeue_task(self, task_id: int) -> bool:
         async with self._lock:
+            await self.conn.execute(
+                "DELETE FROM task_claims WHERE task_id = ?", (task_id,)
+            )
             cur = await self.conn.execute(
                 """
                 UPDATE tasks
                    SET done_runs = 0, status = 'pending', attempts = 0,
-                       last_error = NULL, claim_owner = NULL, claim_at = NULL,
+                       last_error = NULL, operator_note = NULL,
+                       claim_owner = NULL, claim_at = NULL,
                        lease_until = NULL, updated_at = datetime('now')
                  WHERE id = ?
                 """,
@@ -605,9 +772,22 @@ class Database:
             await self.conn.commit()
             return bool(cur.rowcount)
 
-    async def resume_task(self, task_id: int) -> bool:
+    async def resume_task(
+        self, task_id: int, keep_owners: set[str] | None = None
+    ) -> bool:
         """Продолжить задание с текущего прогресса (без обнуления done_runs)."""
         async with self._lock:
+            if keep_owners:
+                markers = ", ".join("?" for _ in keep_owners)
+                await self.conn.execute(
+                    "DELETE FROM task_claims "
+                    f"WHERE task_id = ? AND claim_owner NOT IN ({markers})",
+                    (task_id, *sorted(keep_owners)),
+                )
+            else:
+                await self.conn.execute(
+                    "DELETE FROM task_claims WHERE task_id = ?", (task_id,)
+                )
             cur = await self.conn.execute(
                 """
                 UPDATE tasks
@@ -615,6 +795,7 @@ class Database:
                                      ELSE 'pending' END,
                        attempts = 0,
                        last_error = NULL,
+                       operator_note = NULL,
                        claim_owner = NULL, claim_at = NULL, lease_until = NULL,
                        updated_at = datetime('now')
                  WHERE id = ?
@@ -626,17 +807,56 @@ class Database:
 
     async def set_task_paused(self, task_id: int, paused: bool) -> bool:
         async with self._lock:
+            if paused:
+                # Paused task must not hold a claim: otherwise target_runs
+                # edits leave a phantom claim that blocks available runs.
+                await self.conn.execute(
+                    "DELETE FROM task_claims WHERE task_id = ?", (task_id,)
+                )
             cur = await self.conn.execute(
                 """
                 UPDATE tasks
                    SET status = CASE WHEN ? THEN 'paused'
                                      WHEN done_runs >= target_runs THEN 'done'
                                      ELSE 'pending' END,
+                       operator_note = NULL,
                        claim_owner = NULL, claim_at = NULL, lease_until = NULL,
                        updated_at = datetime('now')
                  WHERE id = ?
                 """,
                 (1 if paused else 0, task_id),
+            )
+            await self.conn.commit()
+            return bool(cur.rowcount)
+
+    async def pause_task_for_sku(
+        self, task_id: int, note: str, owner: str | None = None
+    ) -> bool:
+        """Ставит задачу на паузу: для её SKU кончились неотработанные профили.
+
+        Удаляем только claim текущего потока: другие потоки, если они уже
+        выполняют свои прогоны, должны завершиться штатно.
+        """
+        async with self._lock:
+            if owner:
+                await self.conn.execute(
+                    "DELETE FROM task_claims WHERE task_id = ? AND claim_owner = ?",
+                    (task_id, owner),
+                )
+            else:
+                await self.conn.execute(
+                    "DELETE FROM task_claims WHERE task_id = ?", (task_id,)
+                )
+            cur = await self.conn.execute(
+                """
+                UPDATE tasks
+                   SET status = 'paused',
+                       claim_owner = NULL, claim_at = NULL, lease_until = NULL,
+                       last_error = ?, operator_note = ?,
+                       updated_at = datetime('now')
+                 WHERE id = ?
+                """,
+                (note[:300], note[:300], task_id),
             )
             await self.conn.commit()
             return bool(cur.rowcount)

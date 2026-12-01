@@ -1,14 +1,46 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ApiClient } from "../api";
-import type { LogEvent, RunRow, Stats, ThreadState } from "../types";
+import type { LogEvent, Stats, ThreadState } from "../types";
 import { Modal, ReportPanel, SchedulerPanel } from "../components/Dialogs";
+
+type LogKind = "info" | "success" | "warn" | "error";
+
+const LOG_KINDS: { key: LogKind; label: string }[] = [
+  { key: "info", label: "Информационные" },
+  { key: "success", label: "Успешные" },
+  { key: "warn", label: "Важные" },
+  { key: "error", label: "Ошибки" },
+];
+
+const LOG_FILTERS_KEY = "pulsemarket.log.filters";
+const DEFAULT_LOG_FILTERS: Record<LogKind, boolean> = {
+  info: true,
+  success: true,
+  warn: true,
+  error: true,
+};
+
+function loadLogFilters(): Record<LogKind, boolean> {
+  try {
+    const raw = localStorage.getItem(LOG_FILTERS_KEY);
+    if (!raw) return { ...DEFAULT_LOG_FILTERS };
+    const parsed = JSON.parse(raw) as Partial<Record<LogKind, boolean>>;
+    return {
+      info: parsed.info ?? true,
+      success: parsed.success ?? true,
+      warn: parsed.warn ?? true,
+      error: parsed.error ?? true,
+    };
+  } catch {
+    return { ...DEFAULT_LOG_FILTERS };
+  }
+}
 
 type Props = {
   api: ApiClient;
   stats: Stats | null;
   threads: ThreadState[];
   logs: LogEvent[];
-  runs: RunRow[];
   running: boolean;
   onStart: () => void;
   onStop: () => void;
@@ -20,18 +52,58 @@ type Props = {
 };
 
 export default function WorkerPage(props: Props) {
-  const { stats, threads, logs, runs, running } = props;
-  const [sub, setSub] = useState<"log" | "results">("log");
+  const { stats, threads, logs, running } = props;
   const [dialog, setDialog] = useState<"scheduler" | "report" | null>(null);
+  const [clock, setClock] = useState(Date.now());
+  const [logFilters, setLogFilters] = useState<Record<LogKind, boolean>>(loadLogFilters);
+
+  const logCounts = useMemo<Record<LogKind, number>>(() => {
+    const counts: Record<LogKind, number> = { info: 0, success: 0, warn: 0, error: 0 };
+    for (const entry of logs) counts[logKind(entry.level)] += 1;
+    return counts;
+  }, [logs]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LOG_FILTERS_KEY, JSON.stringify(logFilters));
+    } catch {
+      // Приватный режим или запрет хранилища — фильтры просто не переживут перезапуск.
+    }
+  }, [logFilters]);
+
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => setClock(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [running, stats?.run_started_at]);
+
+  const startedAt = stats?.run_started_at ? Date.parse(stats.run_started_at) : NaN;
+  const elapsed =
+    running && Number.isFinite(startedAt)
+      ? Math.max(0, (clock - startedAt) / 1000)
+      : (stats?.run_elapsed_sec ?? 0);
 
   return (
     <div className="worker">
       <div className="toolbar">
-        <button className="btn primary" onClick={props.onStart} disabled={running}>
-          ▶ Старт
-        </button>
-        <button className="btn danger" onClick={props.onStop} disabled={!running}>
-          ■ Остановить
+        <button
+          className={`${running ? "btn danger" : "btn primary"} run-btn`}
+          onClick={running ? props.onStop : props.onStart}
+          disabled={stats?.run_state === "stopping"}
+          title={running ? "Остановить прогон" : "Запустить прогон"}
+        >
+          <span>
+            {stats?.run_state === "stopping"
+              ? "Останавливаем…"
+              : running
+                ? "■ Остановить"
+                : "▶ Старт"}
+          </span>
+          {(running || elapsed > 0) && (
+            <span className="run-btn-time" title="Время с начала прогона">
+              {formatDuration(elapsed)}
+            </span>
+          )}
         </button>
         <button className="btn ghost" onClick={props.onOpenTasks}>
           Очередь: {stats?.pending ?? 0}
@@ -43,23 +115,6 @@ export default function WorkerPage(props: Props) {
         <button id="btn-report" className="btn" onClick={() => setDialog("report")}>
           Отчёт о ресурсах
         </button>
-        <div className="toolbar-note">
-          {stats?.runs_target
-            ? `Прогресс: ${stats.runs_done ?? 0} / ${stats.runs_target} прогонов · ` +
-              `${stats.progress_percent ?? 0}%`
-            : "Прогресс: очередь пуста"}
-        </div>
-      </div>
-
-      <div className="metrics">
-        <Metric label="Активные потоки" value={stats?.threads_active ?? 0} tone="blue" />
-        <Metric label="В очереди" value={stats?.pending ?? 0} tone="amber" />
-        <Metric label="Успешно" value={stats?.ok ?? 0} tone="green" />
-        <Metric label="Ошибок" value={stats?.errors ?? 0} tone="red" />
-        {(stats?.paused ?? 0) > 0 && (
-          <Metric label="Приостановлено" value={stats?.paused ?? 0} tone="gray" />
-        )}
-        <Metric label="Всего заданий" value={stats?.total ?? 0} tone="gray" />
       </div>
 
       <section className="panel">
@@ -82,6 +137,14 @@ export default function WorkerPage(props: Props) {
                 </div>
                 <div className="thread-main">
                   <div className="thread-body">
+                    {thread.task_id && thread.run_no ? (
+                      <div className="thread-row">
+                        <span>Прогон</span>
+                        <b>
+                          {thread.run_no} / {thread.run_target ?? "?"}
+                        </b>
+                      </div>
+                    ) : null}
                     <div className="thread-row">
                       <span>Запрос</span>
                       <b title={thread.query ?? thread.sku ?? ""}>
@@ -114,13 +177,36 @@ export default function WorkerPage(props: Props) {
         )}
       </section>
 
-      <div className="subtabs">
-        <button className={sub === "log" ? "subtab active" : "subtab"} onClick={() => setSub("log")}>
+      <div className="subtabs log-head">
+        <span className="subtab active">
           Лог <span className="count">{logs.length}</span>
-        </button>
-        <button className={sub === "results" ? "subtab active" : "subtab"} onClick={() => setSub("results")}>
-          Результаты <span className="count">{runs.length}</span>
-        </button>
+        </span>
+        <div className="log-filters">
+          {LOG_KINDS.map((kind) => (
+            <button
+              key={kind.key}
+              type="button"
+              className={`log-filter ${kind.key} ${logFilters[kind.key] ? "on" : "off"}`}
+              onClick={() =>
+                setLogFilters((prev) => ({ ...prev, [kind.key]: !prev[kind.key] }))
+              }
+              title={`Показать/скрыть: ${kind.label}`}
+            >
+              <span className="log-filter-dot" />
+              {kind.label}
+              <span className="count">{logCounts[kind.key]}</span>
+            </button>
+          ))}
+          <button
+            type="button"
+            className="btn small ghost"
+            onClick={() =>
+              setLogFilters({ info: true, success: true, warn: true, error: true })
+            }
+          >
+            Все
+          </button>
+        </div>
         <button
           className="btn small ghost"
           style={{ marginLeft: "auto" }}
@@ -132,16 +218,7 @@ export default function WorkerPage(props: Props) {
         </button>
       </div>
 
-      {sub === "log" ? (
-        <LogView logs={logs} />
-      ) : (
-        <div>
-          <div className="subtabs results-toolbar">
-            <span className="muted">Результаты прогонов: {runs.length}</span>
-          </div>
-          <ResultsTable runs={runs} />
-        </div>
-      )}
+      <LogView logs={logs} enabled={logFilters} />
 
       {dialog && (
         <Modal
@@ -172,7 +249,9 @@ function BrowserPreview({
 }) {
   const [tick, setTick] = useState(0);
   const [failed, setFailed] = useState(false);
-  const active = Boolean(thread.hwnd) && thread.status === "running";
+  // Окно может быть скрыто (kiosk/headless), но браузер и поток работают:
+  // превью доступно через снимок страницы, даже когда hwnd нет.
+  const active = thread.status === "running" || Boolean(thread.hwnd);
   // Скриншот заставляет Chrome перерисовываться, поэтому снимаем кадр только
   // когда окно спрятано. Открытое окно оператор и так видит.
   const polling = active && !thread.browser_visible;
@@ -250,22 +329,35 @@ function BrowserPreview({
   );
 }
 
-function Metric({ label, value, tone }: { label: string; value: number; tone: string }) {
-  return (
-    <div className={`metric metric-${tone}`}>
-      <div className="metric-value">{value}</div>
-      <div className="metric-label">{label}</div>
-    </div>
-  );
+function formatDuration(value: number): string {
+  const total = Math.max(0, Math.floor(value));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  const mm = String(minutes).padStart(2, "0");
+  const ss = String(seconds).padStart(2, "0");
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
 const LOG_ROW = 18;
 
-function LogView({ logs }: { logs: LogEvent[] }) {
+function logKind(level: string): LogKind {
+  return level === "success" || level === "warn" || level === "error" ? level : "info";
+}
+
+function LogView({
+  logs,
+  enabled,
+}: {
+  logs: LogEvent[];
+  enabled: Record<LogKind, boolean>;
+}) {
   const boxRef = useRef<HTMLDivElement>(null);
   const [stick, setStick] = useState(true);
   const [scrollTop, setScrollTop] = useState(0);
   const [height, setHeight] = useState(320);
+
+  const visible = logs.filter((entry) => enabled[logKind(entry.level)]);
 
   useEffect(() => {
     const element = boxRef.current;
@@ -278,12 +370,12 @@ function LogView({ logs }: { logs: LogEvent[] }) {
 
   useEffect(() => {
     if (stick && boxRef.current) boxRef.current.scrollTop = boxRef.current.scrollHeight;
-  }, [logs, stick]);
+  }, [logs, stick, enabled]);
 
   // Окно рендера: в DOM живут только строки в видимой области + запас,
   // поэтому лог на 10k записей не тормозит.
   const start = Math.max(0, Math.floor(scrollTop / LOG_ROW) - 12);
-  const end = Math.min(logs.length, start + Math.ceil(height / LOG_ROW) + 24);
+  const end = Math.min(visible.length, start + Math.ceil(height / LOG_ROW) + 24);
 
   return (
     <div
@@ -295,10 +387,14 @@ function LogView({ logs }: { logs: LogEvent[] }) {
         setStick(element.scrollHeight - element.scrollTop - element.clientHeight < 40);
       }}
     >
-      {logs.length === 0 && <div className="empty">Лог пуст</div>}
-      <div style={{ height: logs.length * LOG_ROW, position: "relative" }}>
+      {visible.length === 0 && (
+        <div className="empty">
+          {logs.length === 0 ? "Лог пуст" : "Нет записей выбранных типов"}
+        </div>
+      )}
+      <div style={{ height: visible.length * LOG_ROW, position: "relative" }}>
         <div style={{ position: "absolute", top: start * LOG_ROW, left: 0, right: 0 }}>
-          {logs.slice(start, end).map((entry, index) => (
+          {visible.slice(start, end).map((entry, index) => (
             <div
               className={`log-row level-${entry.level}`}
               key={start + index}
@@ -312,55 +408,6 @@ function LogView({ logs }: { logs: LogEvent[] }) {
           ))}
         </div>
       </div>
-    </div>
-  );
-}
-
-function ResultsTable({ runs }: { runs: RunRow[] }) {
-  if (runs.length === 0) return <div className="panel empty">Пока нет выполнений</div>;
-  return (
-    <div className="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>#</th>
-            <th>Время</th>
-            <th>Поток</th>
-            <th>SKU</th>
-            <th>Запрос</th>
-            <th>Позиция</th>
-            <th>Корзина</th>
-            <th>Лайк</th>
-            <th>Итог</th>
-          </tr>
-        </thead>
-        <tbody>
-          {runs.map((run) => (
-            <tr key={run.id}>
-              <td className="muted">{run.id}</td>
-              <td>{run.started_at?.replace("T", " ")}</td>
-              <td>{run.thread_id}</td>
-              <td>{run.sku ?? "—"}</td>
-              <td className="ellipsis" title={run.query ?? ""}>
-                {run.query ?? "—"}
-              </td>
-              <td>{run.position ?? "—"}</td>
-              <td>{run.cart_added ? "да" : "—"}</td>
-              <td>{run.liked ? "да" : "—"}</td>
-              <td>
-                <span className={run.result === "ok" ? "tag ok" : "tag err"}>
-                  {run.result === "ok" ? "успех" : "ошибка"}
-                </span>
-                {run.error_msg && (
-                  <span className="err-text" title={run.error_msg}>
-                    {run.error_msg}
-                  </span>
-                )}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
     </div>
   );
 }

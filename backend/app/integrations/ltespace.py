@@ -31,6 +31,65 @@ DEFAULT_FILE = "proxies_ltespace.txt"
 # В файл прокси и в Playwright отдаём схему подключения, а не «режим» порта.
 SCHEME = {"http": "http", "socks": "socks5", "auto": "http"}
 
+# Города LTESpace → часовой пояс. Нужно, чтобы JS-таймзона не спорила с IP:
+# прокси в Казани должен показывать Europe/Moscow, а не пояс ОС.
+CITY_TIMEZONES = {
+    "moscow": "Europe/Moscow",
+    "moskva": "Europe/Moscow",
+    "kazan": "Europe/Moscow",
+    "saint petersburg": "Europe/Moscow",
+    "saint-petersburg": "Europe/Moscow",
+    "sankt-peterburg": "Europe/Moscow",
+    "spb": "Europe/Moscow",
+    "nizhny novgorod": "Europe/Moscow",
+    "krasnodar": "Europe/Moscow",
+    "rostov-on-don": "Europe/Moscow",
+    "rostov": "Europe/Moscow",
+    "voronezh": "Europe/Moscow",
+    "samara": "Europe/Samara",
+    "ufa": "Asia/Yekaterinburg",
+    "yekaterinburg": "Asia/Yekaterinburg",
+    "ekaterinburg": "Asia/Yekaterinburg",
+    "chelyabinsk": "Asia/Yekaterinburg",
+    "perm": "Asia/Yekaterinburg",
+    "omsk": "Asia/Omsk",
+    "novosibirsk": "Asia/Novosibirsk",
+    "krasnoyarsk": "Asia/Krasnoyarsk",
+    "irkutsk": "Asia/Irkutsk",
+    "vladivostok": "Asia/Vladivostok",
+}
+
+# Последний ответ GET /proxies: порт → карточка прокси (город, оператор).
+_PROXY_ITEMS: dict[int, dict[str, Any]] = {}
+
+
+def _remember_items(items: list[dict[str, Any]]) -> None:
+    global _PROXY_ITEMS
+    remembered: dict[int, dict[str, Any]] = {}
+    for item in items:
+        try:
+            port = int(item.get("port") or 0)
+        except (TypeError, ValueError):
+            continue
+        if port > 0:
+            remembered[port] = item
+    _PROXY_ITEMS = remembered
+
+
+def timezone_for_proxy(proxy: Proxy | None) -> str | None:
+    """Часовой пояс по городу прокси LTESpace (если он известен)."""
+    port = port_of(proxy)
+    if not port:
+        return None
+    item = _PROXY_ITEMS.get(port) or {}
+    city = str(item.get("city") or "").strip().lower()
+    if city in CITY_TIMEZONES:
+        return CITY_TIMEZONES[city]
+    if str(item.get("country_code") or "").lower() == "ru":
+        # Неизвестный город РФ — не оставляем пояс другой страны.
+        return "Europe/Moscow"
+    return None
+
 
 class LtespaceError(Exception):
     """Ошибка LTESpace: текст пригоден для показа оператору."""
@@ -109,7 +168,10 @@ class LtespaceClient:
             path += f"?order_id={int(order_id)}"
         answer = self._call("GET", path)
         items = answer.get("proxies")
-        return items if isinstance(items, list) else []
+        result = items if isinstance(items, list) else []
+        if order_id is None:
+            _remember_items(result)
+        return result
 
     def set_rotation(self, port: int, minutes: int) -> dict[str, Any]:
         return self._call(

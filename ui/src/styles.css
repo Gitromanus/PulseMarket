@@ -134,11 +134,16 @@ select:focus {
 
 .head-metrics {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 16px;
+  gap: 6px 16px;
   margin-left: auto;
   color: var(--muted);
   font-size: 12px;
+}
+
+.head-metric {
+  white-space: nowrap;
 }
 
 .head-metric b {
@@ -451,6 +456,10 @@ main {
   white-space: nowrap;
 }
 
+.level-info .log-msg {
+  color: var(--text);
+}
+
 .level-success .log-msg {
   color: var(--green);
 }
@@ -461,6 +470,79 @@ main {
 
 .level-error .log-msg {
   color: var(--red);
+}
+
+.log-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-bottom: 8px;
+}
+
+.subtabs.log-head {
+  width: auto;
+  border-radius: 12px;
+  padding: 6px 8px;
+  flex-wrap: wrap;
+}
+
+.log-head .log-filters {
+  flex: 1 1 auto;
+  margin-bottom: 0;
+}
+
+.log-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.log-filter.on {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.log-filter.off {
+  opacity: 0.45;
+}
+
+.log-filter .count {
+  opacity: 0.75;
+  font-size: 11px;
+}
+
+.log-filter-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: currentColor;
+}
+
+.log-filter.info .log-filter-dot {
+  background: var(--text);
+}
+
+.log-filter.success .log-filter-dot {
+  background: var(--green);
+}
+
+.log-filter.warn .log-filter-dot {
+  background: var(--amber);
+}
+
+.log-filter.error .log-filter-dot {
+  background: var(--red);
 }
 
 .table-wrap {
@@ -829,6 +911,7 @@ legend.mt {
 }
 .table-head {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: flex-start;
   gap: 12px;
@@ -1206,6 +1289,22 @@ body {
 .toolbar-note {
   color: var(--faint);
   font-size: 12px;
+}
+
+.run-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.run-btn-time {
+  padding-left: 10px;
+  border-left: 1px solid rgba(255, 255, 255, 0.32);
+  font-size: 13px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
 }
 
 /* ---------- кнопки ---------- */
@@ -1814,7 +1913,7 @@ option {
 .tasks-page > .table-wrap > table > thead > tr > th:nth-child(1) { width: 46px; }
 .tasks-page > .table-wrap > table > thead > tr > th:nth-child(2) { width: 17%; }
 .tasks-page > .table-wrap > table > thead > tr > th:nth-child(3) { width: 90px; }
-.tasks-page > .table-wrap > table > thead > tr > th:nth-child(4) { width: 76px; }
+.tasks-page > .table-wrap > table > thead > tr > th:nth-child(4) { width: 112px; }
 .tasks-page > .table-wrap > table > thead > tr > th:nth-child(5) { width: 64px; }
 .tasks-page > .table-wrap > table > thead > tr > th:nth-child(6) { width: 56px; }
 .tasks-page > .table-wrap > table > thead > tr > th:nth-child(7) { width: 58px; }
@@ -1828,6 +1927,45 @@ option {
 }
 .tasks-page tbody tr.row-muted:hover > td {
   opacity: 0.8;
+}
+
+/* Группа заданий по SKU: запросы одного товара под общим заголовком */
+.tasks-page tbody tr.task-group > td {
+  background: linear-gradient(
+    90deg,
+    rgba(124, 108, 255, 0.24),
+    rgba(124, 108, 255, 0.1)
+  );
+  border-top: 1px solid rgba(124, 108, 255, 0.5);
+  border-bottom: 1px solid rgba(124, 108, 255, 0.22);
+  box-shadow: inset 4px 0 0 var(--accent);
+  padding: 12px 14px;
+  font-size: 1em;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+}
+.tasks-page tbody tr.task-group:hover > td {
+  background: linear-gradient(
+    90deg,
+    rgba(124, 108, 255, 0.32),
+    rgba(124, 108, 255, 0.16)
+  );
+}
+.tasks-page .group-caret {
+  display: inline-block;
+  width: 18px;
+  color: var(--accent-2);
+  font-size: 1.15em;
+  font-weight: 700;
+}
+.tasks-page .group-sku {
+  font-size: 1.06em;
+  letter-spacing: 0.025em;
+}
+.tasks-page .group-meta {
+  font-size: 0.94em;
+  opacity: 0.92;
 }
 
 /* Клик по строке задания открывает историю */
@@ -1900,4 +2038,90 @@ option {
 }
 .content--full .worker .thread-main .browser-preview-empty {
   height: 104px;
+}
+
+/* Номер текущего прогона задания */
+.run-now {
+  color: var(--accent-2, #5eead4);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* ---------- позиция в таблице заданий ---------- */
+.pos-cell {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  white-space: nowrap;
+}
+.pos-cell b {
+  font-weight: 650;
+}
+.pos-up {
+  color: var(--green);
+  font-size: 11.5px;
+}
+.pos-down {
+  color: var(--red);
+  font-size: 11.5px;
+}
+
+/* единственная панель в разделе настроек занимает всю ширину */
+.settings .grid > .panel:only-child {
+  grid-column: 1 / -1;
+}
+
+/* Потоки: три карточки в ряд на широком экране, без обрезанной третьей */
+.content--full .worker .threads {
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  max-height: 46vh;
+  padding-right: 2px;
+  scrollbar-gutter: stable;
+}
+.content--full .worker .thread-card {
+  height: 100%;
+}
+
+
+/* Tasks: toolbar alignment and row status colors */
+.tasks-page .subtabs {
+  width: 100%;
+  flex-wrap: wrap;
+}
+.tasks-search-row {
+  justify-content: flex-end;
+}
+.tasks-page .tasks-search-row input {
+  flex: 0 1 340px;
+  max-width: 340px;
+}
+.tasks-page tbody tr.row-done > td {
+  background: rgba(52, 211, 153, 0.1);
+  opacity: 1;
+}
+.tasks-page tbody tr.row-done:hover > td {
+  background: rgba(52, 211, 153, 0.16);
+}
+.tasks-page tbody tr.row-done > td:first-child {
+  box-shadow: inset 3px 0 0 rgba(52, 211, 153, 0.7);
+}
+.tasks-page tbody tr.row-done > td:nth-child(8) {
+  color: var(--green);
+}
+.tasks-page tbody tr.row-active > td {
+  background: rgba(251, 191, 36, 0.14);
+  opacity: 1;
+}
+.tasks-page tbody tr.row-active:hover > td {
+  background: rgba(251, 191, 36, 0.22);
+}
+.tasks-page tbody tr.row-active > td:first-child {
+  box-shadow: inset 3px 0 0 var(--amber);
+}
+.tasks-page tbody tr.row-active > td:nth-child(8) {
+  color: var(--amber);
+  font-weight: 650;
+}
+.tasks-page tbody tr.row-active.row-open > td {
+  background: rgba(251, 191, 36, 0.24);
 }

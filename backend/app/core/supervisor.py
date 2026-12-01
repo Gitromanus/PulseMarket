@@ -9,15 +9,18 @@ from __future__ import annotations
 
 import asyncio
 import random
+import json
 from datetime import datetime
 from typing import Any
 
 from .config import AppSettings, load_settings
 from .events import EventBus
 from .license import require_license
+from . import sku_usage
 from ..browser import win_window
 from ..browser.profiles import ProfileStore
 from ..browser.providers import BrowserProvider, ProviderError, build_provider
+from ..browser.fingerprints import audit_store
 from ..browser.proxies import ProxyAssignments, ProxyPool
 from ..browser.session import BrowserSession
 from ..db.database import Database
@@ -27,10 +30,12 @@ from ..flows.ozon import run_ozon
 from ..integrations.ltespace import (
     LtespaceError,
     auto_rotation_snapshot,
+    exit_ip_via_proxy,
+    port_of,
     proxy_exit_ips,
-    rotate_all,
     rotate_for_proxy,
     sync_proxies,
+    timezone_for_proxy,
 )
 
 # Ошибки сети/прокси на первой навигации: задание не валим, а один раз
@@ -55,9 +60,31 @@ def _is_proxy_auth_error(text: str) -> bool:
 async def _proxy_exit_ip(session: Any) -> str | None:
     """Внешний IP сессии: запрос идёт через тот же прокси, что и браузер.
 
-    ``context.request`` использует прокси контекста, поэтому это реальный
-    адрес, с которого Ozon видит поток, — по нему и видна ротация.
+    У внешних сессий (AdsPower/CDP) ``context.request`` — отдельный HTTP-клиент
+    без прокси браузера: он показывал реальный IP оператора. Поэтому для них
+    открываем короткую вкладку в самом браузере и читаем ответ из DOM.
     """
+    if getattr(session, "external", False):
+        page = None
+        try:
+            page = await session.context.new_page()
+            await page.goto(
+                "https://api.ipify.org?format=json",
+                wait_until="domcontentloaded",
+                timeout=15000,
+            )
+            data = json.loads((await page.inner_text("body")).strip())
+        except Exception:  # noqa: BLE001 — определение IP не должно ломать сценарий
+            return None
+        finally:
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        ip = data.get("ip") if isinstance(data, dict) else None
+        return str(ip) if ip else None
+
     try:
         response = await session.context.request.get(
             "https://api.ipify.org?format=json", timeout=10000
@@ -75,18 +102,10 @@ def _short_error(exc: Exception) -> str:
     return str(exc).splitlines()[0][:160]
 
 
-PRODUCT_VIEW_STEPS = [
-    ("установили геолокацию", 0.4),
-    ("открыли главную маркетплейса", 0.6),
-    ("ввели поисковый запрос", 0.8),
-    ("проскроллили выдачу", 1.0),
-    ("открыли карточку конкурента", 0.7),
-    ("вернулись в выдачу", 0.5),
-    ("открыли целевую карточку", 0.9),
-    ("пролистали фото", 0.8),
-    ("прочитали описание", 1.0),
-    ("проверили отзывы", 1.2),
-]
+
+
+class NoProfilesForSku(RuntimeError):
+    """Для SKU не осталось профилей, ещё не отработавших товар."""
 
 
 class Supervisor:
@@ -103,12 +122,21 @@ class Supervisor:
         self._error_streak = 0
         self._block_streak = 0
         self._captcha_restarts = 0
-        self._captcha_restarting = False
         self._profiles: ProfileStore | None = None
         self._proxies: ProxyPool | None = None
         self._assignments = ProxyAssignments()
         self._provider: BrowserProvider | None = None
         self.sessions: dict[int, BrowserSession] = {}
+        # Последний прокси каждого потока: нужен обработчику капчи после того,
+        # как браузер уже закрыт и state.proxy очищен.
+        self._thread_proxy: dict[int, Any] = {}
+        # Потоки, которые уже открыли браузер в текущем общем прогоне. Первый
+        # заход не ждёт таймерную автосмену IP: иначе старт стоит 5–8 минут.
+        self._thread_started: set[int] = set()
+        # Таймер общего прогона: старт, финиш и зафиксированная длительность.
+        self._run_started_at: datetime | None = None
+        self._run_finished_at: datetime | None = None
+        self._run_elapsed_sec: float = 0.0
         # Профиль и прокси выдаются на каждый прогон заново (см. _browser_scenario).
 
     # ---------- публичное состояние ----------
@@ -131,6 +159,9 @@ class Supervisor:
     async def metrics(self) -> dict[str, Any]:
         counts = await self.db.counts()
         progress = await self.db.progress()
+        elapsed = self._run_elapsed_sec
+        if self.state in ("running", "stopping") and self._run_started_at is not None:
+            elapsed = max(0.0, (datetime.now() - self._run_started_at).total_seconds())
         counts.update(
             {
                 "runs_done": progress["done"],
@@ -143,6 +174,17 @@ class Supervisor:
                 "run_state": self.state,
                 "ok": self.stats["ok"],
                 "errors": self.stats["errors"],
+                "run_started_at": (
+                    self._run_started_at.isoformat(timespec="seconds")
+                    if self._run_started_at
+                    else None
+                ),
+                "run_finished_at": (
+                    self._run_finished_at.isoformat(timespec="seconds")
+                    if self._run_finished_at
+                    else None
+                ),
+                "run_elapsed_sec": round(elapsed, 1),
             }
         )
         return counts
@@ -159,14 +201,49 @@ class Supervisor:
             return {"ok": False, "error": "Прогон уже запущен"}
 
         settings = load_settings()
+        if not settings.browser.enabled:
+            # Раньше выключение браузера включало демо-заглушку со случайными
+            # позициями. Реальные задания так выполнять нельзя.
+            await self.bus.log(
+                None,
+                "Демо-режим без браузера отключён: задания выполняются в реальном браузере",
+                "warn",
+            )
+            settings.browser.enabled = True
         license_error = require_license()
         if license_error:
             await self.bus.log(None, license_error, "error")
             return {"ok": False, "error": license_error}
         if self.sync is not None and settings.general.sync_enabled:
             await self.sync.cycle()  # подтянуть свежие строки до старта потоков
+        if settings.browser.headless:
+            await self.bus.log(
+                None,
+                "Headless-режим легко определяется антиботом: для Ozon надёжнее "
+                "работать с обычным окном Chrome",
+                "warn",
+            )
+        if settings.browser.enabled:
+            try:
+                audit = await asyncio.to_thread(audit_store)
+            except Exception:  # noqa: BLE001 — аудит не должен мешать запуску
+                audit = {}
+            if audit.get("profiles"):
+                await self.bus.log(
+                    None,
+                    f"Отпечатки: записей {audit['profiles']}, уникальных seed "
+                    f"{audit['unique_seeds']}, GPU-вариантов {len(audit.get('gpu', {}))}",
+                )
+                if audit.get("duplicate_gpu"):
+                    await self.bus.log(
+                        None,
+                        "Отпечатки: у нескольких профилей одинаковый GPU — "
+                        "для полной изоляции используйте антидетект по CDP",
+                        "warn",
+                    )
         threads = threads_override or settings.general.threads
         pending = await self.db.count_pending()
+        runs_left = await self.db.count_available_runs()
         if pending == 0:
             counts = await self.db.counts()
             finished = int(counts.get("done", 0)) + int(counts.get("errors", 0))
@@ -185,6 +262,9 @@ class Supervisor:
             return {"ok": False, "error": message}
 
         self.state = "running"
+        self._run_started_at = datetime.now()
+        self._run_finished_at = None
+        self._run_elapsed_sec = 0.0
         self.stats = {"ok": 0, "errors": 0}
         self._error_streak = 0
         self._block_streak = 0
@@ -194,6 +274,8 @@ class Supervisor:
             self._captcha_restarts = 0
         self._stop.clear()
         self.sessions.clear()
+        self._thread_proxy.clear()
+        self._thread_started.clear()
 
         if settings.browser.enabled:
             # Свежие прокси LTESpace подтягиваем до создания пула: иначе поток
@@ -206,38 +288,23 @@ class Supervisor:
                         f"LTESpace: прокси обновлены — {result['written']} в пуле, "
                         f"пропущено {result['skipped']}",
                     )
+                    proxies = result.get("proxies") or []
+                    if proxies and all(
+                        not item.get("manual_rotation_available") for item in proxies
+                    ):
+                        await self.bus.log(
+                            None,
+                            "LTESpace: все прокси на shared-тарифе — ручной ротации нет, "
+                            "при капче IP меняется только по таймеру. Для стабильной работы "
+                            "лучше приватные прокси или другой город/оператор",
+                            "warn",
+                        )
                     if result.get("settings_changed"):
                         settings = load_settings()
                 except LtespaceError as exc:
                     await self.bus.log(
                         None, f"LTESpace: прокси не обновлены — {exc}", "warn"
                     )
-            # Каждый прогон — новый IP: на приватных каналах дёргаем ссылку
-            # ротации до открытия браузеров.
-            if (
-                settings.ltespace.enabled
-                and settings.ltespace.rotate_before_run
-                and settings.ltespace.api_key
-            ):
-                try:
-                    rotated = await asyncio.to_thread(rotate_all, settings)
-                    ips = ", ".join(
-                        f"{port}: {ip}"
-                        for port, ip in rotated.get("new_ips", {}).items()
-                    )
-                    await self.bus.log(
-                        None,
-                        f"LTESpace: IP сменён перед прогоном — "
-                        f"{len(rotated['rotated'])} шт., без ручной ротации "
-                        f"{len(rotated['skipped'])}"
-                        + (f" · {ips}" if ips else ""),
-                    )
-                except LtespaceError as exc:
-                    await self.bus.log(
-                        None, f"LTESpace: смена IP перед прогоном не удалась — {exc}", "warn"
-                    )
-            # Пулы переживают остановку прогона: круговой обход продолжается
-            # со следующего профиля/прокси, а не начинается заново.
             if self._profiles is None:
                 self._profiles = ProfileStore(settings)
             else:
@@ -296,8 +363,18 @@ class Supervisor:
             from ..browser.providers import engine_name
             from .config import system_timezone
 
-            tz = settings.browser.timezone or system_timezone()
-            tz_note = "из настроек" if settings.browser.timezone else "системный"
+            sample_tz = (
+                timezone_for_proxy(self._proxies.items[0])
+                if self._proxies.size
+                else None
+            )
+            tz = settings.browser.timezone or sample_tz or system_timezone()
+            if settings.browser.timezone:
+                tz_note = "из настроек"
+            elif sample_tz:
+                tz_note = "по городу прокси"
+            else:
+                tz_note = "системный"
             channel = settings.browser.channel
             await self.bus.log(
                 None,
@@ -321,17 +398,24 @@ class Supervisor:
             self._proxies = None
             self._provider = None
 
-        if pending < threads:
+        if runs_left < threads:
             await self.bus.log(
                 None,
-                f"Потоков {threads}, а заданий в очереди {pending}: одновременно "
-                f"смогут работать не более {pending} потоков. Повторы одной строки "
-                "идут последовательно — добавьте строки в таблицу.",
+                f"Потоков {threads}, прогонов осталось {runs_left}: одновременно "
+                f"сможет работать {max(1, runs_left)}, остальные потоки дождутся "
+                "освобождения прогонов.",
                 "warn",
             )
 
         self.threads = {
-            i: {"id": i, "status": "idle", "task_id": None, "browser_visible": False}
+            i: {
+                "id": i,
+                "status": "idle",
+                "task_id": None,
+                "run_no": None,
+                "run_target": None,
+                "browser_visible": False,
+            }
             for i in range(1, threads + 1)
         }
         await self.bus.publish("run_state", {"state": self.state, "threads": threads})
@@ -385,204 +469,148 @@ class Supervisor:
             await asyncio.sleep(0.3)
         return await self.start(threads_override)
 
-    async def _wait_for_auto_rotation(self, settings: AppSettings) -> set[int]:
-        """Ждёт, пока shared-прокси сам сменит IP по таймеру.
+    async def _handle_captcha(
+        self, thread_id: int, settings: AppSettings, owner: str
+    ) -> bool:
+        """Капча одного потока: меняем IP только его канала, не трогая остальные.
 
-        Возвращает порты прокси с новым IP — как только сменился хотя бы
-        один канал, прогон можно продолжать на нём, не дожидаясь остальных.
-        Пустое множество — IP не сменился (или ожидание отменили).
+        Возвращает True, если поток может продолжать работу. Другие потоки
+        в это время не останавливаются.
         """
-        try:
-            snapshot = await asyncio.to_thread(auto_rotation_snapshot, settings)
-            baseline = await asyncio.to_thread(proxy_exit_ips, settings)
-        except Exception as exc:  # noqa: BLE001 — ожидание не должно ронять ядро
+        self._captcha_restarts += 1
+        limit = settings.ltespace.captcha_restart_limit
+        if limit and self._captcha_restarts > limit:
             await self.bus.log(
-                None,
-                f"Капча: не удалось узнать IP прокси — {type(exc).__name__}: {exc}",
-                "warn",
-            )
-            return set()
-        if not baseline:
-            # Прокси мобильные, первый запрос иногда не проходит с первого раза.
-            for _ in range(2):
-                await asyncio.sleep(5)
-                try:
-                    baseline = await asyncio.to_thread(proxy_exit_ips, settings)
-                except Exception:  # noqa: BLE001
-                    baseline = {}
-                if baseline:
-                    break
-        if not baseline:
-            await self.bus.log(
-                None,
-                "Капча: не удалось получить реальный IP через прокси — прогон остановлен",
+                thread_id,
+                f"Капча повторилась {limit} раз — этот поток останавливается, "
+                "остальные потоки продолжают работу",
                 "error",
             )
-            return set()
+            return False
 
-        interval = max((int(info["rotation"]) for info in snapshot.values()), default=5)
-        # Чуть больше интервала ротации на случай задержки у провайдера,
-        # но не дольше 20 минут, чтобы не висеть бесконечно.
+        state = self.threads.get(thread_id) or {}
+        proxy = self._thread_proxy.get(thread_id)
+        if proxy is None and self._proxies:
+            proxy = self._proxies.find(state.get("proxy_raw"))
+        if proxy is None:
+            await self.bus.log(
+                thread_id,
+                "Капча: прокси потока уже освобождён — пауза 60 с перед повтором",
+                "warn",
+            )
+            await asyncio.sleep(60)
+            return self.state == "running"
+
+        try:
+            rotated = await asyncio.to_thread(rotate_for_proxy, settings, proxy)
+        except LtespaceError as exc:
+            rotated = {"ok": False, "error": str(exc)}
+
+        if rotated.get("ok"):
+            note = ""
+            if rotated.get("new_ip"):
+                note = f": {rotated.get('old_ip') or '?'} → {rotated['new_ip']}"
+            await self.bus.log(
+                thread_id,
+                f"Капча: IP канала сменён (порт {rotated.get('port')}){note} — "
+                "остальные потоки продолжают работу",
+                "success",
+            )
+            return True
+
+        reason = rotated.get("error") or "ручная ротация недоступна"
+        await self.bus.log(
+            thread_id,
+            f"Капча: {reason}. Ждём автосмену IP этого канала, "
+            "остальные потоки продолжают работу",
+            "warn",
+        )
+        return await self._wait_for_proxy_rotation(
+            thread_id, settings, proxy, label="Капча"
+        )
+
+    async def _wait_for_proxy_rotation(
+        self,
+        thread_id: int,
+        settings: AppSettings,
+        proxy: Any,
+        *,
+        label: str = "IP",
+        check_runs: bool = True,
+    ) -> bool:
+        """Ждёт смены IP одного прокси, пока остальные потоки работают."""
+        prefix = f"{label}:"
+        port = port_of(proxy) or 0
+        try:
+            baseline = await asyncio.to_thread(exit_ip_via_proxy, proxy, 30.0)
+        except Exception as exc:  # noqa: BLE001
+            await self.bus.log(
+                thread_id, f"{prefix} не удалось получить IP канала — {exc}", "warn"
+            )
+            baseline = None
+        if not baseline:
+            await self.bus.log(
+                thread_id,
+                f"{prefix} внешний IP канала не получен — пауза 60 с перед повтором",
+                "warn",
+            )
+            await asyncio.sleep(60)
+            return self.state == "running"
+
+        try:
+            snapshot = await asyncio.to_thread(auto_rotation_snapshot, settings)
+        except Exception:  # noqa: BLE001
+            snapshot = {}
+        interval = int((snapshot.get(port) or {}).get("rotation") or 5)
         limit_sec = max(300, min(interval * 60 + 150, 1200))
         loop = asyncio.get_running_loop()
         deadline = loop.time() + limit_sec
-        current_note = ", ".join(f"порт {port}: {ip}" for port, ip in baseline.items())
         await self.bus.log(
-            None,
-            f"Капча: ручной ротации нет (shared). Текущие IP — {current_note}. "
-            f"Ждём автосмену раз в {interval} мин, проверяем реальный IP каждые 20 с — "
-            f"как только сменится хотя бы один канал, продолжим на нём "
-            f"(максимум {round(limit_sec / 60)} мин)",
+            thread_id,
+            f"{prefix} текущий IP порта {port} — {baseline}. Ждём автосмену "
+            f"до {round(limit_sec / 60)} мин, остальные потоки работают",
             "warn",
         )
         next_note = loop.time() + 120
         while True:
             await asyncio.sleep(20)
-            if self.state == "running":
+            if self.state != "running":
+                return False
+            if check_runs and await self.db.count_available_runs() == 0:
                 await self.bus.log(
-                    None,
-                    "Капча: прогон запущен вручную — ожидание смены IP отменено",
+                    thread_id,
+                    f"{prefix} пока ждали смену IP, все прогоны уже выполнены — "
+                    "поток завершается",
                 )
-                return set()
+                return False
             now = loop.time()
             if now >= deadline:
                 await self.bus.log(
-                    None,
-                    f"Капча: IP не сменился за {round(limit_sec / 60)} мин — "
-                    "прогон остановлен",
+                    thread_id,
+                    f"{prefix} IP порта {port} не сменился за "
+                    f"{round(limit_sec / 60)} мин — поток останавливается",
                     "error",
                 )
-                return set()
+                return False
             try:
-                current = await asyncio.to_thread(proxy_exit_ips, settings)
-            except Exception:  # noqa: BLE001 — одна неудачная проверка не критична
-                current = {}
-            changed = {
-                port
-                for port, old_ip in baseline.items()
-                if (new_ip := current.get(port)) and new_ip != old_ip
-            }
-            if changed:
-                for port in sorted(changed):
-                    await self.bus.log(
-                        None,
-                        f"Капча: IP прокси {port} сменился "
-                        f"{baseline[port]} → {current[port]}",
-                        "success",
-                    )
-                if len(changed) < len(baseline):
-                    await self.bus.log(
-                        None,
-                        f"Капча: свежих прокси {len(changed)} из {len(baseline)} — "
-                        "продолжаем на них, остальные каналы в этом прогоне не используем",
-                    )
-                return changed
+                current = await asyncio.to_thread(exit_ip_via_proxy, proxy, 30.0)
+            except Exception:  # noqa: BLE001
+                current = None
+            if current and current != baseline:
+                await self.bus.log(
+                    thread_id,
+                    f"{prefix} IP порта {port} сменился {baseline} → {current} — "
+                    "поток продолжает работу",
+                    "success",
+                )
+                return True
             if now >= next_note:
                 left = max(1, round((deadline - now) / 60))
                 await self.bus.log(
-                    None, f"Капча: IP ещё не сменился, ждём… (осталось ~{left} мин)"
+                    thread_id,
+                    f"{prefix} IP ещё не сменился, ждём… (осталось ~{left} мин)",
                 )
                 next_note = now + 120
-
-    async def _restart_after_captcha(self, settings: AppSettings) -> None:
-        """Капча Ozon: глушим прогон, меняем IP и стартуем заново.
-
-        Ограничение повторов защищает от бесконечного цикла, если капча
-        висит на всех каналах: после ``captcha_restart_limit`` автоперезапуск
-        выключается, прогон остаётся остановленным.
-        """
-        if self._captcha_restarting:
-            return
-        self._captcha_restarting = True
-        try:
-            self._captcha_restarts += 1
-            limit = settings.ltespace.captcha_restart_limit
-            if limit and self._captcha_restarts > limit:
-                await self.bus.log(
-                    None,
-                    f"Капча повторилась {limit} раз — автоперезапуск остановлен, "
-                    "проверьте прокси вручную",
-                    "error",
-                )
-                if self.state == "running":
-                    await self.stop(reason="капча Ozon — лимит автоперезапусков")
-                return
-
-            if self.state == "running":
-                await self.stop(reason="капча Ozon — ждём смены IP")
-                # Даём закрыться браузерам и watchdog, прежде чем стартовать.
-                await asyncio.sleep(0.5)
-
-            rotated: dict[str, Any] = {"rotated": [], "skipped": [], "errors": {}, "new_ips": {}}
-            allowed_ports: set[int] | None = None
-            try:
-                rotated = await asyncio.to_thread(rotate_all, settings)
-                await self.bus.log(
-                    None,
-                    f"Капча: IP сменён у {len(rotated['rotated'])} прокси"
-                    + (
-                        f", без ручной ротации {len(rotated['skipped'])}"
-                        if rotated["skipped"]
-                        else ""
-                    )
-                    + (
-                        f", ошибок {len(rotated['errors'])}"
-                        if rotated["errors"]
-                        else ""
-                    )
-                    + (
-                        " · "
-                        + ", ".join(
-                            f"{port}: {ip}"
-                            for port, ip in rotated.get("new_ips", {}).items()
-                        )
-                        if rotated.get("new_ips")
-                        else ""
-                    ),
-                    "warn",
-                )
-            except LtespaceError as exc:
-                await self.bus.log(
-                    None, f"Капча: сменить IP не удалось — {exc}", "warn"
-                )
-            except Exception as exc:  # noqa: BLE001 — ротация не должна ломать перезапуск
-                await self.bus.log(
-                    None, f"Капча: ошибка смены IP — {type(exc).__name__}: {exc}", "warn"
-                )
-
-            if settings.ltespace.enabled and not rotated["rotated"] and rotated["skipped"]:
-                # Shared-тариф: ручной ротации нет, но IP меняется по таймеру.
-                # Не останавливаем прогон навсегда — ждём смены IP и стартуем.
-                changed = await self._wait_for_auto_rotation(settings)
-                if not changed:
-                    return
-                allowed_ports = changed
-
-            delay = settings.ltespace.captcha_restart_delay_sec
-            if delay:
-                await self.bus.log(None, f"Перезапуск прогона через {delay} с")
-                await asyncio.sleep(delay)
-
-            if self.state != "running" and await self.db.count_unfinished() > 0:
-                result = await self.start(reset_captcha=False, allowed_ports=allowed_ports)
-                if not result.get("ok"):
-                    await self.bus.log(
-                        None,
-                        f"Капча: перезапуск не удался — {result.get('error')}",
-                        "error",
-                    )
-            else:
-                await self.bus.log(None, "Перезапуск не нужен: очередь пуста")
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 — цикл прогона не должен падать
-            await self.bus.log(
-                None,
-                f"Автоперезапуск после капчи не удался: {type(exc).__name__}: {exc}",
-                "error",
-            )
-        finally:
-            self._captcha_restarting = False
 
     def busy_profile_paths(self) -> set[str]:
         """Папки профилей, занятые потоками: ручной режим не должен их открывать."""
@@ -602,7 +630,10 @@ class Supervisor:
         if not changed:
             return {
                 "ok": False,
-                "error": "Окно не найдено: headless-режим или CDP-провайдер управляет окном сам",
+                "error": (
+                    "Окно браузера не найдено. Если включён headless, отключите "
+                    "«Без окна (headless)» и перезапустите прогон"
+                ),
             }
         return {"ok": True, "thread_id": thread_id, "visible": session.visible}
 
@@ -623,7 +654,8 @@ class Supervisor:
         waiting_logged = False
         while not self._stop.is_set():
             lease_minutes = max(30, int(settings.general.repeat_cooldown_min) + 15)
-            task = await self.db.claim_task(f"thread-{thread_id}", lease_minutes=lease_minutes)
+            owner = f"thread-{thread_id}"
+            task = await self.db.claim_task(owner, lease_minutes=lease_minutes)
             if task is None:
                 if await self.db.count_unfinished() == 0:
                     await self.bus.log(thread_id, "Очередь пуста, поток завершает работу")
@@ -657,7 +689,7 @@ class Supervisor:
                 try:
                     await asyncio.sleep(delay)
                 except asyncio.CancelledError:
-                    await self.db.release_task(task["id"])
+                    await self.db.release_task(task["id"], owner)
                     raise
 
             state.update(
@@ -666,6 +698,8 @@ class Supervisor:
                     "status": "running",
                     "sku": task["sku"],
                     "query": task["query"],
+                    "run_no": int(task.get("run_no") or 1),
+                    "run_target": int(task.get("target_runs") or 1),
                     "profile": None,
                     "proxy": None,
                     "proxy_ip": None,
@@ -682,13 +716,16 @@ class Supervisor:
             started = None  # отметку ставит SQLite в локальном часовом поясе
             steps: list[dict[str, Any]] = []
             try:
-                if settings.browser.enabled and self._provider is not None:
-                    position, cart, liked = await self._browser_scenario(
-                        thread_id, task, settings, steps, state
+                if self._provider is None:
+                    raise RuntimeError(
+                        "Браузер не инициализирован: проверьте настройки браузера"
                     )
-                else:
-                    position, cart, liked = await self._scenario(thread_id, task, settings, steps)
-                updated = await self.db.complete_task(task["id"], position, cart, liked)
+                position, cart, liked = await self._browser_scenario(
+                    thread_id, task, settings, steps, state
+                )
+                updated = await self.db.complete_task(
+                    task["id"], position, cart, liked, owner=owner
+                )
                 self.stats["ok"] += 1
                 self._error_streak = 0
                 self._block_streak = 0
@@ -725,15 +762,28 @@ class Supervisor:
                         await self.sync.append_order(task, position)
                     await self.sync.push_now()
             except asyncio.CancelledError:
-                await self.db.release_task(task["id"])
+                await self.db.release_task(task["id"], owner)
                 state["task_id"] = None
+                state["run_no"] = None
+                state["run_target"] = None
                 await self._publish_thread(thread_id)
                 raise
+            except NoProfilesForSku as exc:
+                await self.db.pause_task_for_sku(task["id"], str(exc), owner)
+                await self.bus.log(thread_id, str(exc), "warn")
+                await self.bus.publish(
+                    "tasks_changed", {"action": "no-profiles", "id": task["id"]}
+                )
+                state["task_id"] = None
+                state["run_no"] = None
+                state["run_target"] = None
+                await self._publish_thread(thread_id)
+                continue
             except Exception as exc:  # noqa: BLE001 — любая ошибка сценария не должна ронять прогон
                 self.stats["errors"] += 1
                 self._error_streak += 1
                 text = str(exc).lower()
-                await self.db.fail_task(task["id"], str(exc)[:300])
+                await self.db.fail_task(task["id"], owner=owner, error=str(exc)[:300])
                 if "product_unavailable" in text:
                     # Товар снят/закончился: повторять 10 раз бессмысленно.
                     await self.db.mark_error(task["id"], str(exc)[:300])
@@ -758,19 +808,27 @@ class Supervisor:
                     and settings.ltespace.enabled
                     and settings.ltespace.restart_on_captcha
                 ):
-                    # Капча — не ошибка задания: после смены IP его нужно
-                    # повторить, иначе очередь «пустеет» и прогон встаёт.
-                    await self.db.release_after_captcha(task["id"])
+                    # Капча одного потока: закрываем только его браузер,
+                    # меняем IP его канала. Остальные потоки продолжают.
+                    await self.db.release_after_captcha(task["id"], owner)
                     await self.bus.log(
                         thread_id,
-                        "Ozon показал капчу: закрываем браузеры, меняем IP и "
-                        "запускаем прогон заново",
+                        "Ozon показал капчу: этот поток меняет IP, остальные "
+                        "потоки продолжают работу",
                         "warn",
                     )
-                    asyncio.create_task(
-                        self._restart_after_captcha(settings), name="captcha-restart"
+                    state["status"] = "waiting"
+                    await self._publish_thread(thread_id)
+                    can_continue = await self._handle_captcha(
+                        thread_id, settings, owner
                     )
-                    return
+                    state["task_id"] = None
+                    state["run_no"] = None
+                    state["run_target"] = None
+                    await self._publish_thread(thread_id)
+                    if not can_continue:
+                        return
+                    continue
                 if "ozon_blocked" in text or "антибот" in text:
                     self._block_streak += 1
                     if settings.ltespace.enabled and settings.ltespace.rotate_on_block:
@@ -837,6 +895,8 @@ class Supervisor:
                 await asyncio.sleep(1)
 
             state["task_id"] = None
+            state["run_no"] = None
+            state["run_target"] = None
             await self._publish_thread(thread_id)
 
             # Не открываем следующую карточку в ту же секунду: у человека
@@ -871,9 +931,36 @@ class Supervisor:
 
         profile = None
         allow_ephemeral = settings.view.profile_use_pct < 100
+        sku = str(task.get("sku") or "")
+        excluded = sku_usage.used(sku) if sku else set()
+        if sku and not allow_ephemeral:
+            active = self._profiles.list("active")
+            if not active:
+                raise NoProfilesForSku(f"SKU {sku}: нет активных профилей")
+            left = [item for item in active if item.id not in excluded]
+            if not left:
+                raise NoProfilesForSku(
+                    f"SKU {sku}: все {len(active)} профилей уже отработали этот товар"
+                )
         for attempt in range(60):
+            # Состав профилей мог измениться, пока ждали: пересчитываем
+            # исключения на каждой итерации, иначе при нескольких потоках
+            # можно повторно взять профиль, который только что отработал SKU.
+            if sku:
+                excluded = sku_usage.used(sku)
+                if not allow_ephemeral:
+                    active = self._profiles.list("active")
+                    if not active:
+                        raise NoProfilesForSku(f"SKU {sku}: нет активных профилей")
+                    left = [item for item in active if item.id not in excluded]
+                    if not left:
+                        raise NoProfilesForSku(
+                            f"SKU {sku}: все {len(active)} профилей уже отработали этот товар"
+                        )
             candidate, _ = self._profiles.acquire(
-                settings.view.profile_use_pct, allow_ephemeral=allow_ephemeral
+                settings.view.profile_use_pct,
+                allow_ephemeral=allow_ephemeral,
+                exclude=excluded,
             )
             if candidate is not None:
                 # Профиль жёстко привязан к прокси. Если этот прокси уже занят
@@ -1000,11 +1087,76 @@ class Supervisor:
                 raise RuntimeError(
                     "нет свободных прокси: уменьшите число потоков или расширьте пул"
                 )
+        if (
+            proxy is not None
+            and settings.ltespace.enabled
+            and settings.ltespace.rotate_before_run
+            and settings.ltespace.api_key
+        ):
+            if self._proxies.busy_count(proxy) > 1:
+                await self.bus.log(
+                    thread_id,
+                    "IP не меняю: этот прокси сейчас используют несколько потоков",
+                    "warn",
+                )
+            else:
+                try:
+                    rotated = await asyncio.to_thread(rotate_for_proxy, settings, proxy)
+                except LtespaceError as exc:
+                    rotated = {"ok": False, "error": str(exc)}
+                if rotated.get("ok"):
+                    ip_note = ""
+                    if rotated.get("old_ip") or rotated.get("new_ip"):
+                        ip_note = (
+                            f": {rotated.get('old_ip') or '?'} → "
+                            f"{rotated.get('new_ip') or '?'}"
+                        )
+                    await self.bus.log(
+                        thread_id,
+                        f"LTESpace: IP сменён перед прогоном "
+                        f"(порт {rotated.get('port')}){ip_note}",
+                        "success",
+                    )
+                elif rotated.get("mode") == "timer":
+                    if thread_id not in self._thread_started:
+                        await self.bus.log(
+                            thread_id,
+                            "LTESpace: первый прогон потока — стартуем на текущем IP, "
+                            "автосмену ждём со следующего прогона",
+                            "warn",
+                        )
+                    else:
+                        await self.bus.log(
+                            thread_id,
+                            f"LTESpace: ручной ротации нет — ждём автосмену IP "
+                            f"порта {rotated.get('port')}",
+                            "warn",
+                        )
+                        changed = await self._wait_for_proxy_rotation(
+                            thread_id,
+                            settings,
+                            proxy,
+                            label="Ротация",
+                            check_runs=False,
+                        )
+                        if not changed:
+                            raise RuntimeError(
+                                "IP прокси не сменился по таймеру — прогон остановлен"
+                            )
+                else:
+                    await self.bus.log(
+                        thread_id,
+                        f"LTESpace: IP перед прогоном не сменён — "
+                        f"{rotated.get('error') or 'неизвестная ошибка'}",
+                        "warn",
+                    )
+        self._thread_proxy[thread_id] = proxy
         state.update(
             {
                 "profile": profile.label,
                 "profile_kind": profile.kind,
                 "proxy": proxy.masked() if proxy else "direct",
+                "proxy_raw": proxy.raw if proxy else None,
                 "proxy_ip": None,
             }
         )
@@ -1017,8 +1169,11 @@ class Supervisor:
 
         session: BrowserSession | None = None
         try:
-            session = await self._provider.open(profile, proxy)
+            session = await self._provider.open(
+                profile, proxy, timezone=timezone_for_proxy(proxy)
+            )
             self.sessions[thread_id] = session
+            self._thread_started.add(thread_id)
             state.update({"hwnd": session.hwnd, "browser_visible": session.visible})
             if session.hwnd and not settings.browser.headless:
                 # По умолчанию окно скрыто: оператор видит живое превью и
@@ -1036,6 +1191,16 @@ class Supervisor:
             await self._publish_thread(thread_id)
 
             exit_ip = await _proxy_exit_ip(session) if proxy is not None else None
+            if proxy is not None and not exit_ip:
+                # Браузерный запрос мог не пройти (Firefox/Camoufox, таймаут,
+                # блокировка ipify). Прямая проверка того же прокси надёжнее:
+                # оператор должен видеть фактический IP потока.
+                try:
+                    exit_ip = await asyncio.to_thread(
+                        exit_ip_via_proxy, proxy, 20.0
+                    )
+                except Exception:  # noqa: BLE001
+                    exit_ip = None
             if exit_ip:
                 state["proxy_ip"] = exit_ip
                 await self._publish_thread(thread_id)
@@ -1057,6 +1222,8 @@ class Supervisor:
                     location = f" · артефакты: {exc.artifact}" if exc.artifact else ""
                     raise RuntimeError(f"{exc}{location}") from exc
                 steps.extend(result.get("steps", []))
+                if str(task.get("sku") or ""):
+                    sku_usage.mark(profile.id, str(task["sku"]))
                 return (
                     result.get("position"),
                     int(result.get("cart", 0)),
@@ -1078,7 +1245,7 @@ class Supervisor:
                 f"Браузерный прогон ок: {result.get('title')} (HTTP {result.get('status')})",
                 "success",
             )
-            return None, 0, 0
+            return None, None, False, 0, 0
         except ProviderError as exc:
             raise RuntimeError(f"браузер: {exc}") from exc
         finally:
@@ -1090,41 +1257,9 @@ class Supervisor:
             self.sessions.pop(thread_id, None)
             if proxy is not None:
                 self._proxies.release(proxy)
-            state.update({"profile": None, "proxy": None,
+            state.update({"profile": None, "proxy": None, "proxy_raw": None,
                     "proxy_ip": None, "hwnd": None, "browser_visible": False})
             await self._publish_thread(thread_id)
-
-    async def _scenario(
-        self,
-        thread_id: int,
-        task: dict[str, Any],
-        settings: AppSettings,
-        steps: list[dict[str, Any]],
-    ) -> tuple[int, int, int]:
-        """Заглушка сценария. Реальные шаги — app.flows.ozon (M3)."""
-        view = settings.view
-        for name, weight in PRODUCT_VIEW_STEPS:
-            if self._stop.is_set():
-                raise asyncio.CancelledError()
-            delay = random.uniform(0.4, 1.4) * weight
-            await asyncio.sleep(delay)
-            steps.append(
-                {
-                    "step": name,
-                    "at": datetime.now().strftime("%H:%M:%S"),
-                    "delay": round(delay, 2),
-                }
-            )
-            await self.bus.log(thread_id, name)
-
-        cart = 1 if random.randint(1, 100) <= view.cart_pct else 0
-        liked = 1 if random.randint(1, 100) <= view.like_pct else 0
-        position = random.randint(3, 74)
-        if cart:
-            await self.bus.log(thread_id, "Товар добавлен в корзину (профиль → папка выкупов)")
-        if liked:
-            await self.bus.log(thread_id, "Поставлен лайк товару")
-        return position, cart, liked
 
     # ---------- служебное ----------
 
@@ -1147,6 +1282,11 @@ class Supervisor:
         if self.state == "idle":
             return
         self.state = "idle"
+        if self._run_started_at is not None:
+            self._run_finished_at = datetime.now()
+            self._run_elapsed_sec = max(
+                0.0, (self._run_finished_at - self._run_started_at).total_seconds()
+            )
         self._stop.set()
         await self.bus.publish(
             "run_state",

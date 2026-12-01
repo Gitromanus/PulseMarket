@@ -16,6 +16,7 @@ type TaskRow = {
   priority: number;
   last_result: string | null;
   last_position: number | null;
+  prev_position: number | null;
   last_cart: number | null;
   last_liked: number | null;
   last_finished: string | null;
@@ -23,6 +24,12 @@ type TaskRow = {
   last_error_msg: string | null;
   ok_runs: number;
   error_runs: number;
+  active_claims?: number;
+  active_run_nos?: string | null;
+  sku_profiles_done?: number;
+  sku_profiles_total?: number;
+  sku_profiles_left?: number;
+  operator_note?: string | null;
 };
 
 type TasksResponse = {
@@ -58,6 +65,44 @@ const STATUS: Record<string, string> = {
   paused: "на паузе",
 };
 
+function positionInfo(row: TaskRow): { current: number | null; delta: number | null } {
+  const current = row.last_position ?? row.position;
+  if (current == null || row.prev_position == null) return { current, delta: null };
+  return { current, delta: current - row.prev_position };
+}
+
+function PositionCell({ row }: { row: TaskRow }) {
+  const { current, delta } = positionInfo(row);
+  return (
+    <div className="pos-cell">
+      <b>{current ?? "—"}</b>
+      {delta !== null && delta !== 0 ? (
+        <span className={delta < 0 ? "pos-up" : "pos-down"}>
+          {delta < 0 ? `▲ ${Math.abs(delta)}` : `▼ ${delta}`}
+        </span>
+      ) : delta === 0 ? (
+        <span className="muted">=</span>
+      ) : null}
+      {row.last_finished ? (
+        <span className="muted">{row.last_finished.slice(11, 19)}</span>
+      ) : null}
+    </div>
+  );
+}
+
+function activeRuns(row: TaskRow): string {
+  const raw = row.active_run_nos;
+  if (!raw) return "";
+  const numbers = raw
+    .split(",")
+    .map((value) => Number(value))
+    .filter((value) => Number.isFinite(value) && value > 0)
+    .sort((a, b) => a - b);
+  if (!numbers.length) return "";
+  if (numbers.length === 1) return `№${numbers[0]}`;
+  return `№${numbers[0]}–${numbers[numbers.length - 1]}`;
+}
+
 const svg = (path: JSX.Element) => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
     {path}
@@ -81,6 +126,7 @@ export default function TasksPage({ api, onNotice, onChanged }: Props) {
   const [formOpen, setFormOpen] = useState(false);
   const [editId, setEditId] = useState<number | null>(null);
   const [runs, setRuns] = useState<RunRow[]>([]);
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [form, setForm] = useState({ query: "", sku: "", url: "", geo: "", target_runs: 1 });
 
   const load = useCallback(async () => {
@@ -96,15 +142,27 @@ export default function TasksPage({ api, onNotice, onChanged }: Props) {
     void load();
   }, [load]);
 
+  useEffect(() => {
+    // Живые номера прогонов и статусы: таблица обновляется, пока открыта.
+    const timer = window.setInterval(() => void load(), 3000);
+    return () => window.clearInterval(timer);
+  }, [load]);
+
   const act = async (work: () => Promise<unknown>, done: string) => {
     setBusy(true);
     try {
-      await work();
-      onNotice(done);
+      const result = await work();
+      const warning =
+        result && typeof result === "object" && "warning" in result
+          ? String((result as { warning?: string }).warning || "")
+          : "";
+      onNotice(warning ? `⚠ ${warning}` : done);
       await load();
       onChanged();
+      return result;
     } catch (error) {
       onNotice(String(error).replace("Error: ", ""));
+      return null;
     } finally {
       setBusy(false);
     }
@@ -150,7 +208,8 @@ export default function TasksPage({ api, onNotice, onChanged }: Props) {
           ? api.put(`/api/tasks/${editId}`, payload)
           : api.post("/api/tasks", payload),
       editId ? "Задание сохранено" : "Задание добавлено",
-    ).then(() => {
+    ).then((result) => {
+      if (!result) return;
       setFormOpen(false);
       setEditId(null);
       setForm({ query: "", sku: "", url: "", geo: "", target_runs: 1 });
@@ -188,6 +247,26 @@ export default function TasksPage({ api, onNotice, onChanged }: Props) {
     if (filter === "pending") return row.status === "pending" || row.status === "claimed" || row.status === "running";
     return row.status === filter;
   });
+  const groups: { sku: string; rows: TaskRow[] }[] = [];
+  const groupIndex = new Map<string, number>();
+  for (const row of items) {
+    const key = row.sku || "";
+    const index = groupIndex.get(key);
+    if (index === undefined) {
+      groupIndex.set(key, groups.length);
+      groups.push({ sku: key, rows: [row] });
+    } else {
+      groups[index].rows.push(row);
+    }
+  }
+  const toggleGroup = (sku: string) => {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(sku)) next.delete(sku);
+      else next.add(sku);
+      return next;
+    });
+  };
   const clearQueue = () => {
     if (!window.confirm("Убрать из очереди все задания, которые ещё не взяты в работу?")) return;
     void act(() => api.post("/api/tasks/queue/clear"), "Очередь очищена — задания на паузе");
@@ -201,11 +280,6 @@ export default function TasksPage({ api, onNotice, onChanged }: Props) {
         <div className="table-head">
           <div>
             <b>Таблица заданий</b>
-            <div className="field-hint">
-              Задания и результаты хранятся в приложении. Добавляйте, правьте и удаляйте
-              запросы здесь — Excel больше не нужен. Приглушённые строки — не в очереди
-              (пауза, ошибка или выполнено). Клик по строке открывает историю прогонов.
-            </div>
           </div>
           <div className="head-metrics">
             <span className="head-metric">
@@ -267,8 +341,12 @@ export default function TasksPage({ api, onNotice, onChanged }: Props) {
           >
             Очистить очередь
           </button>
+          <button className="btn primary" onClick={openAdd}>
+            Добавить задание
+          </button>
         </div>
-        <div className="input-row" style={{ marginTop: 10 }}>
+        <div className="input-row tasks-search-row" style={{ marginTop: 10 }}>
+          <div className="spacer" />
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -276,10 +354,6 @@ export default function TasksPage({ api, onNotice, onChanged }: Props) {
           />
           <button className="btn" onClick={() => void load()} disabled={busy}>
             Обновить
-          </button>
-          <div className="spacer" />
-          <button className="btn primary" onClick={openAdd}>
-            Добавить задание
           </button>
         </div>
       </div>
@@ -292,20 +366,49 @@ export default function TasksPage({ api, onNotice, onChanged }: Props) {
               <th>Запрос</th>
               <th>SKU</th>
               <th>Прогоны</th>
-              <th>Позиция</th>
+              <th>Позиция в поиске</th>
               <th>Корзина</th>
               <th>Лайки</th>
               <th>Статус</th>
-              <th>Последний результат</th>
               <th />
             </tr>
           </thead>
           <tbody>
-            {items.map((row) => (
+            {groups.map((group) => {
+              const done = group.rows.reduce((sum, row) => sum + row.done_runs, 0);
+              const target = group.rows.reduce((sum, row) => sum + row.target_runs, 0);
+              const total = group.rows[0]?.sku_profiles_total ?? 0;
+              const left = group.rows.length
+                ? Math.min(...group.rows.map((row) => row.sku_profiles_left ?? 0))
+                : 0;
+              return (
+                <Fragment key={`g-${group.sku}`}>
+                  <tr className="task-group" onClick={() => toggleGroup(group.sku)}>
+                    <td colSpan={9}>
+                      <span className="group-caret">
+                        {collapsed.has(group.sku) ? "▸" : "▾"}
+                      </span>
+                      <b className="group-sku">{group.sku || "Без SKU"}</b>
+                      <span className="muted group-meta">
+                        {" · "}запросов {group.rows.length} · прогоны {done}/{target}
+                        {" · "}профилей осталось {left} из {total}
+                      </span>
+                    </td>
+                  </tr>
+                  {!collapsed.has(group.sku) &&
+                    group.rows.map((row) => (
               <Fragment key={row.id}>
                 <tr
                   className={[
-                    ["pending", "claimed", "running"].includes(row.status) ? "" : "row-muted",
+                    row.status === "done" ? "row-done" : "",
+                    row.status === "claimed" ||
+                    row.status === "running" ||
+                    Boolean(row.active_claims)
+                      ? "row-active"
+                      : "",
+                    ["pending", "claimed", "running", "done"].includes(row.status)
+                      ? ""
+                      : "row-muted",
                     history === row.id ? "row-open" : "",
                   ]
                     .filter(Boolean)
@@ -322,51 +425,20 @@ export default function TasksPage({ api, onNotice, onChanged }: Props) {
                     <span title={row.query}>{row.query}</span>
                   </td>
                   <td>{row.sku || "—"}</td>
-                  <td>{`${row.done_runs} / ${row.target_runs}`}</td>
-                  <td>{row.last_position ?? row.position ?? "—"}</td>
+                  <td title={activeRuns(row) ? `Сейчас выполняется ${activeRuns(row)}` : undefined}>
+                    {`${row.done_runs} / ${row.target_runs}`}
+                    {row.active_claims ? (
+                      <span className="run-now"> · {activeRuns(row)}</span>
+                    ) : null}
+                  </td>
+                  <td>
+                    <PositionCell row={row} />
+                  </td>
                   <td>{row.cart_adds}</td>
                   <td>{row.likes}</td>
                   <td>{STATUS[row.status] ?? row.status}</td>
                   <td>
-                    {row.last_result === "ok" ? (
-                      <span className="ok-text">
-                        ок · поз. {row.last_position ?? "—"} · корз. {row.last_cart ?? 0}
-                      </span>
-                    ) : row.last_result === "error" ? (
-                      <span className="err-text" title={row.last_error_msg ?? ""}>
-                        ошибка
-                      </span>
-                    ) : (
-                      "—"
-                    )}
-                    {row.last_finished ? (
-                      <span className="muted"> · {row.last_finished.slice(11, 19)}</span>
-                    ) : null}
-                  </td>
-                  <td>
                     <div className="row-actions">
-                      <button
-                        className="btn icon"
-                        title="Начать заново: обнулить прогресс"
-                        onClick={() => {
-                          if (
-                            !window.confirm(
-                              `Начать задание «${row.query}» заново? Выполненные ` +
-                                `прогоны (${row.done_runs} из ${row.target_runs}) ` +
-                                "обнулятся.",
-                            )
-                          ) {
-                            return;
-                          }
-                          void act(
-                            () => api.post(`/api/tasks/${row.id}/requeue`),
-                            "Задание начнёт заново с нуля",
-                          );
-                        }}
-                        disabled={busy}
-                      >
-                        {ICON.queue}
-                      </button>
                       {row.status === "paused" || row.status === "error" ? (
                         <button
                           className="btn icon"
@@ -401,6 +473,28 @@ export default function TasksPage({ api, onNotice, onChanged }: Props) {
                       )}
                       <button
                         className="btn icon"
+                        title="Начать заново: обнулить прогресс"
+                        onClick={() => {
+                          if (
+                            !window.confirm(
+                              `Начать задание «${row.query}» заново? Выполненные ` +
+                                `прогоны (${row.done_runs} из ${row.target_runs}) ` +
+                                "обнулятся.",
+                            )
+                          ) {
+                            return;
+                          }
+                          void act(
+                            () => api.post(`/api/tasks/${row.id}/requeue`),
+                            "Задание начнёт заново с нуля",
+                          );
+                        }}
+                        disabled={busy}
+                      >
+                        {ICON.queue}
+                      </button>
+                      <button
+                        className="btn icon"
                         title="Изменить"
                         onClick={() => openEdit(row)}
                         disabled={busy}
@@ -420,7 +514,7 @@ export default function TasksPage({ api, onNotice, onChanged }: Props) {
                 </tr>
                 {history === row.id && (
                   <tr key={`h-${row.id}`}>
-                    <td colSpan={10}>
+                    <td colSpan={9}>
                       <div className="history-block">
                         <table>
                           <thead>
@@ -475,10 +569,13 @@ export default function TasksPage({ api, onNotice, onChanged }: Props) {
                   </tr>
                 )}
               </Fragment>
-            ))}
+                    ))}
+                </Fragment>
+              );
+            })}
             {!items.length && (
               <tr>
-                <td colSpan={10} className="muted">
+                <td colSpan={9} className="muted">
                   {filter === "pending"
                     ? "Очередь пуста"
                     : filter === "paused"

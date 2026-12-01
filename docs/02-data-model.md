@@ -259,7 +259,6 @@ push  (30–60 с): выбрать tasks WHERE updated_at > last_push AND sheet_
 ```jsonc
 {
   "general": {
-    "fingerprint_key": "",              // только для совместимых провайдеров
     "google_credentials": "C:/app/creds/sa.json",
     "spreadsheet_id": "",
     "sheet_tasks": "ПФ2",
@@ -286,7 +285,7 @@ push  (30–60 с): выбрать tasks WHERE updated_at > last_push AND sheet_
     "other_sellers_pct": 10,
     "see_also_pct": 10,
     "compare_pct": 5,
-    "review_like_pct": 10,
+    "review_like_pct": 0,
     "max_search_pages": 3,
     "card_time_sec": [180, 320],
     "reviews_time_sec": [40, 90]
@@ -299,6 +298,13 @@ push  (30–60 с): выбрать tasks WHERE updated_at > last_push AND sheet_
     "check_url": "https://example.com/",// проверочная страница M2
     "locale": "ru-RU",
     "timezone": "Europe/Moscow"
+  },
+  "captcha": {
+    "api_key": "2captcha-key",          // ключ сервиса, в UI скрыт
+    "enabled": true,
+    "solve_timeout_sec": 180,           // 30..600
+    "poll_interval_sec": 5,             // 2..30
+    "attempts": 2                       // 1..5, каждая попытка платная
   },
   "license": { "key": "", "server": "https://lic.example/api" }
 }

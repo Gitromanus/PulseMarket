@@ -23,7 +23,12 @@ class Proxy:
     password: str | None = None
 
     def playwright(self) -> dict[str, str]:
-        data = {"server": self.server}
+        data = {
+            "server": self.server,
+            # Playwright включает прокси и для 127.0.0.1: без bypass локальная
+            # страница аудита уходит на прокси и возвращает его заглушку.
+            "bypass": "127.0.0.1,localhost,<local>",
+        }
         if self.username:
             data["username"] = self.username
         if self.password:
@@ -142,6 +147,11 @@ class ProxyPool:
             return False
         return self._busy.get(proxy.raw, 0) < max(1, self.max_per_proxy)
 
+    def busy_count(self, proxy: Proxy | None) -> int:
+        if proxy is None:
+            return 0
+        return self._busy.get(proxy.raw, 0)
+
     def release(self, proxy: Proxy | None) -> None:
         if proxy is None:
             return
@@ -232,6 +242,24 @@ class ProxyAssignments:
                 counts[chosen.raw] += 1
             self._save(data)
             return len(profile_ids)
+
+    def set(self, profile_id: str, raw: str) -> None:
+        """Закрепляет за профилем конкретный прокси (например, после блокировки)."""
+        with _ASSIGN_LOCK:
+            data = self._load()
+            data["profiles"][profile_id] = raw
+            self._save(data)
+
+    def forget(self, profile_id: str) -> bool:
+        """Убирает закрепление прокси за удалённым профилем."""
+        with _ASSIGN_LOCK:
+            data = self._load()
+            profiles: dict[str, str] = data["profiles"]
+            if profile_id not in profiles:
+                return False
+            profiles.pop(profile_id, None)
+            self._save(data)
+            return True
 
     def reassign(self, profile_id: str, pool: ProxyPool, avoid: set[str] | None = None) -> Proxy | None:
         """Меняет прокси профиля на самый свободный, по возможности не из avoid."""

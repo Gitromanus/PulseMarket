@@ -22,7 +22,8 @@ from ..browser.proxies import Proxy, ProxyPool
 from ..browser.session import BrowserSession
 from ..core.config import AppSettings, app_data_dir, load_settings
 from ..core.events import EventBus
-from ..flows.ozon import _find_challenge
+from ..integrations.ltespace import timezone_for_proxy
+from ..flows.ozon import _challenge_blank, _find_challenge
 
 OZON_CHECK_URL = "https://www.ozon.ru/search/?text=%D0%BB%D0%B0%D0%BC%D0%BF%D0%BE%D1%87%D0%BA%D0%B0&from_global=true"
 BLOCK_MARKERS = ("нет соединения", "доступ ограничен", "incident", "обратиться в поддержку")
@@ -216,7 +217,9 @@ class ProxyCheckManager:
             "checked_at": datetime.now().strftime("%H:%M:%S"),
         }
         try:
-            session = await provider.open(profile, proxy)
+            session = await provider.open(
+                profile, proxy, timezone=timezone_for_proxy(proxy)
+            )
             try:
                 ip_response = await session.context.request.get(
                     "https://api.ipify.org?format=json", timeout=10000
@@ -294,6 +297,10 @@ class ProxyCheckManager:
             return "blocked", "страница-заглушка Ozon"
         try:
             if await _find_challenge(page):
+                # Пустая «Antibot Captcha» — это уже не авто-челлендж, который
+                # проходит сам, а жёсткий блок IP: помечаем для prune.
+                if await _challenge_blank(page):
+                    return "blocked", "пустая капча Ozon (403)"
                 return "challenge", None
         except Exception:  # noqa: BLE001
             pass

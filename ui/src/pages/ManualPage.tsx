@@ -17,7 +17,6 @@ export default function ManualPage({ api, onNotice }: Props) {
   const [profiles, setProfiles] = useState<ProfileLists | null>(null);
   const [items, setItems] = useState<ManualItem[]>([]);
   const [profilePath, setProfilePath] = useState("");
-  const [proxy, setProxy] = useState("");
   const [url, setUrl] = useState("https://www.ozon.ru/cart");
   const [busy, setBusy] = useState(false);
 
@@ -45,7 +44,6 @@ export default function ManualPage({ api, onNotice }: Props) {
     try {
       const result = await api.post<{ ok: boolean; error?: string }>("/api/manual/start", {
         profile_path: profilePath || null,
-        proxy: proxy || null,
         url: url || null,
       });
       onNotice(result.ok ? "Браузер открыт — можно оформлять заказ" : (result.error ?? "Не удалось открыть"));
@@ -117,9 +115,6 @@ export default function ManualPage({ api, onNotice }: Props) {
                 )}
             </select>
           </Field>
-          <Field label="Прокси" hint="пусто = напрямую; socks5://user:pass@host:port">
-            <input value={proxy} onChange={(event) => setProxy(event.target.value)} placeholder="socks5://…" />
-          </Field>
           <Field label="Стартовая страница">
             <input value={url} onChange={(event) => setUrl(event.target.value)} />
           </Field>
@@ -127,6 +122,7 @@ export default function ManualPage({ api, onNotice }: Props) {
             {busy ? "Открываем…" : "Открыть браузер"}
           </button>
           <div className="field-hint">
+            Прокси берётся из настроек: закреплённый за профилем или первый из списка.
             Откройте корзину профиля, оформите заказ вручную и закройте сессию. Профиль, занятый
             потоком прогона, открыть нельзя.
           </div>

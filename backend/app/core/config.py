@@ -86,7 +86,6 @@ class QuickActions(BaseModel):
 
 
 class GeneralSettings(BaseModel):
-    fingerprint_key: str = ""
     proxies_file: str = ""
     dir_active: str = ""
     dir_done: str = ""
@@ -103,6 +102,8 @@ class GeneralSettings(BaseModel):
     # Пауза перед повторным заходом в ту же строку. По умолчанию выключена:
     # каждый прогон идёт с нового профиля и прокси, поэтому смысла ждать нет.
     repeat_cooldown_min: int = Field(default=0, ge=0, le=1440)
+    # Сколько дней не прогревать профиль повторно (0 — греть каждый раз).
+    warmup_repeat_days: int = Field(default=7, ge=0, le=365)
     error_limit: int = Field(default=10, ge=0)
     sync_enabled: bool = True
     sync_interval_sec: int = Field(default=30, ge=10, le=600)
@@ -124,8 +125,19 @@ class ViewSettings(BaseModel):
     other_sellers_pct: int = Field(default=10, ge=0, le=100)
     see_also_pct: int = Field(default=10, ge=0, le=100)
     compare_pct: int = Field(default=5, ge=0, le=100)
-    review_like_pct: int = Field(default=10, ge=0, le=100)
-    max_search_pages: int = Field(default=10, ge=1, le=20)
+    # Оставлено для совместимости со старыми settings.json. Оценки полезности
+    # отзывов не ставим: в анонимном профиле кнопки «Да/Нет» не работают.
+    review_like_pct: int = Field(default=0, ge=0, le=100)
+    # Ozon отдаёт ~36–40 карточек на страницу выдачи: для позиции 500+
+    # нужно 13–15 страниц. Страницы листаются по nextPage пагинатора.
+    max_search_pages: int = Field(default=20, ge=1, le=50)
+    # SKU не нашёлся в выдаче: открыть карточку по прямой ссылке из задания
+    # и выполнить действия. Позиция в поиске останется неизвестной.
+    direct_card_on_missing: bool = True
+    # Глубокие позиции: после первых экранов прокрутки догружать остальную
+    # выдачу через тот же API, что использует бесконечный скролл Ozon. Иначе
+    # бот только прокручивает и пропускает позиции глубже ~150.
+    deep_position_api: bool = True
     card_time_sec: tuple[int, int] = (180, 320)
     reviews_time_sec: tuple[int, int] = (40, 90)
 
@@ -139,8 +151,18 @@ class ViewSettings(BaseModel):
 
 
 class BrowserSettings(BaseModel):
-    provider: Literal["vanilla", "camoufox", "cdp"] = "vanilla"
+    provider: Literal["vanilla", "camoufox", "cdp", "adspower", "shardx"] = "vanilla"
     cdp_endpoint: str = "http://127.0.0.1:3001"
+    # AdsPower Local API: ключ из «Настройки → API (Local API)».
+    adspower_api: str = "http://127.0.0.1:50325"
+    adspower_key: str = ""
+    adspower_group: str = "0"
+    adspower_prefix: str = "pm-"
+    # ShardBrowser (pip install shardx): локальный движок без лимита профилей.
+    # Пусто — шаблон выбирается случайно из библиотеки 220 устройств.
+    shardx_platform: str = "Windows"
+    # Пусто — кэш движка в %LOCALAPPDATA%\shardx-sdk (по умолчанию SDK).
+    shardx_cache_dir: str = ""
     channel: Literal["auto", "chrome", "edge", "chromium"] = "auto"
     headless: bool = False
     # Показывать окно браузера сразу после запуска. По умолчанию скрыто:
@@ -150,6 +172,27 @@ class BrowserSettings(BaseModel):
     timezone: str = ""            # пусто — системный пояс (как у ОС и IP)
     enabled: bool = False           # потоки открывают реальный браузер
     check_url: str = "https://example.com/"
+
+
+class FingerprintSettings(BaseModel):
+    """Fingerprint Pro (fingerprint.com): внешняя проверка отпечатков профилей.
+
+    Ключ типа Public — он и так попадает в JS на странице, поэтому хранится в
+    настройках, а не в секретах. В дашборде его стоит ограничить origin'ом
+    `http://127.0.0.1` (страница аудита отдаётся локальным бэкендом).
+    """
+
+    api_key: str = ""
+    audit_limit: int = Field(default=5, ge=1, le=50)
+
+
+class CaptchaSettings(BaseModel):
+    """2Captcha: решение пазла Ozon методом Drag & Drop (DragAndDropTask)."""
+    api_key: str = "84f786a8dbf3f9cfc1512712289ca0a8"
+    enabled: bool = True
+    solve_timeout_sec: int = Field(default=180, ge=30, le=600)
+    poll_interval_sec: int = Field(default=5, ge=2, le=30)
+    attempts: int = Field(default=2, ge=1, le=5)
 
 
 class LicenseSettings(BaseModel):
@@ -181,6 +224,8 @@ class AppSettings(BaseModel):
     browser: BrowserSettings = Field(default_factory=BrowserSettings)
     license: LicenseSettings = Field(default_factory=LicenseSettings)
     ltespace: LtespaceSettings = Field(default_factory=LtespaceSettings)
+    fingerprint: FingerprintSettings = Field(default_factory=FingerprintSettings)
+    captcha: CaptchaSettings = Field(default_factory=CaptchaSettings)
 
 
 def load_settings() -> AppSettings:

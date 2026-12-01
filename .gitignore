@@ -30,3 +30,7 @@ dist/
 
 # Выгрузки чужих страниц для офлайн-тестов (получаются tools/capture_ozon.py)
 backend/tests/fixtures/
+
+# Временные профили браузера из отладочных запусков
+backend/scripts/_vanilla_profile/
+backend/scripts/_vprof1/

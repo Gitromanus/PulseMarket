@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
+from ..browser import adspower, fingerprints, fp_audit, shardbrowser
+from ..browser.fingerprints import audit_store
 from ..browser.profiles import ProfileStore
 from ..browser.providers import ProviderError, build_provider, check_chromium
 from ..browser.proxies import ProxyAssignments, ProxyPool, parse_proxy
-from ..core.config import load_settings
+from ..core import profile_actions, sku_usage, warmup
+from ..core.config import load_settings, save_settings
 from ..flows.check import run_check
 
 router = APIRouter(prefix="/api/browser", tags=["browser"])
@@ -27,6 +32,8 @@ class GenerateProfiles(BaseModel):
 
 class WarmupStart(BaseModel):
     count: int = Field(default=10, ge=1, le=500)
+    # Греть даже те профили, что прогреты недавно.
+    force: bool = False
 
 
 class ProxyLine(BaseModel):
@@ -35,6 +42,17 @@ class ProxyLine(BaseModel):
 
 class PruneRequest(BaseModel):
     include_errors: bool = False
+
+
+class FingerprintAuditStart(BaseModel):
+    count: int = Field(default=5, ge=1, le=50)
+    profiles: list[str] | None = None
+    # Ключ из формы: не требуем отдельного «Сохранить» перед проверкой.
+    api_key: str | None = Field(default=None, max_length=200)
+
+
+class FingerprintAttach(BaseModel):
+    profile_id: str | None = Field(default=None, max_length=100)
 
 
 def _proxy_path(settings) -> Path | None:
@@ -73,6 +91,151 @@ def _proxy_rows(settings, statuses: dict[str, str]) -> dict:
     }
 
 
+@router.get("/fingerprints")
+async def fingerprints() -> dict:
+    """Аудит отпечатков: сколько профилей, уникальных seed и совпадений GPU/экранов."""
+    return await asyncio.to_thread(audit_store)
+
+
+@router.get("/adspower")
+async def adspower_status() -> dict:
+    """Состояние AdsPower Local API: доступность, ключ, количество профилей."""
+    settings = load_settings()
+    return await asyncio.to_thread(adspower.status, settings.browser)
+
+
+@router.get("/adspower/open")
+async def adspower_open() -> dict:
+    """Открытые вручную профили AdsPower (CDP-порт есть и на Free-тарифе)."""
+    return {"items": await asyncio.to_thread(adspower.discover_open)}
+
+
+@router.get("/shardx")
+async def shardx_status() -> dict:
+    """Состояние ShardBrowser: сохранённые профили, отображение, активные."""
+    settings = load_settings()
+    return await asyncio.to_thread(shardbrowser.status, settings)
+
+
+@router.get("/proxy-plan")
+async def proxy_plan() -> dict:
+    """Прокси, закреплённые за профилями: для ручного переноса в AdsPower.
+
+    На Free-тарифе Local API закрыт, поэтому профиль в AdsPower нельзя создать
+    с прокси программно. Здесь отдаём готовые поля, чтобы вставить их в
+    карточку профиля один раз (адрес LTESpace при ротации IP не меняется).
+    """
+    settings = load_settings()
+    pool = ProxyPool(settings.general.proxies_file or None)
+    mapping = ProxyAssignments().all()
+    items: list[dict] = []
+    for profile in ProfileStore(settings).list("active"):
+        proxy = pool.find(mapping.get(profile.id))
+        if proxy is None:
+            items.append({"name": profile.label, "assigned": False})
+            continue
+        parsed = urlparse(proxy.server)
+        scheme = "socks5" if parsed.scheme.startswith("socks") else "http"
+        host = parsed.hostname or ""
+        port = parsed.port or 0
+        user = proxy.username or ""
+        password = proxy.password or ""
+        items.append(
+            {
+                "name": profile.label,
+                "assigned": True,
+                "type": scheme,
+                "host": host,
+                "port": port,
+                "user": user,
+                "password": password,
+                "line": f"{host}:{port}:{user}:{password}",
+            }
+        )
+    return {"items": items}
+
+
+
+@router.post("/fp-audit/attach")
+async def fp_audit_attach(payload: FingerprintAttach, request: Request) -> dict:
+    """Проверка уже открытого профиля AdsPower через CDP (без Local API)."""
+    settings = load_settings()
+    if not (settings.fingerprint.api_key or "").strip():
+        return {"ok": False, "error": "Сначала задайте Public API key Fingerprint"}
+    port = getattr(request.app.state, "port", 8765)
+    try:
+        stored = await fp_audit.check_open_profile(
+            settings.fingerprint.api_key,
+            f"http://127.0.0.1:{port}",
+            payload.profile_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)[:400]}
+    await request.app.state.bus.log(
+        None,
+        "Fingerprint (AdsPower, открытый профиль): "
+        f"{stored['visitor_id']} · IP {stored.get('ip') or '—'}",
+        "success",
+    )
+    return {
+        "ok": True,
+        "item": {
+            "profile": stored.get("label"),
+            "visitor_id": stored.get("visitor_id"),
+            "ip": stored.get("ip"),
+            "confidence": stored.get("confidence"),
+        },
+    }
+
+
+
+@router.get("/fp-audit")
+async def fp_audit_status(request: Request) -> dict:
+    """Результаты внешней проверки через Fingerprint Pro + текущий прогресс."""
+    manager = request.app.state.fp_audit
+    return {"status": manager.status(), **fp_audit.snapshot()}
+
+
+@router.post("/fp-audit/start")
+async def fp_audit_start(payload: FingerprintAuditStart, request: Request) -> dict:
+    """Проверяет профили на fingerprint.com: visitorId, confidence, IP."""
+    supervisor = request.app.state.sup
+    if supervisor.state != "idle":
+        return {"ok": False, "error": "Сначала остановите прогон: проверка отпечатков отдельно"}
+    if request.app.state.warmup.status().get("running"):
+        return {"ok": False, "error": "Сначала дождитесь окончания прогрева профилей"}
+    if request.app.state.proxy_check.status().get("running"):
+        return {"ok": False, "error": "Сначала дождитесь окончания проверки прокси"}
+    settings = load_settings()
+    key = (payload.api_key or "").strip()
+    if key and key != settings.fingerprint.api_key:
+        # Страница аудита берёт ключ из настроек — сохраняем форму сразу.
+        settings.fingerprint.api_key = key
+        save_settings(settings)
+    busy = supervisor.busy_profile_paths() | request.app.state.manual.busy_paths()
+    count = payload.count or settings.fingerprint.audit_limit
+    port = getattr(request.app.state, "port", 8765)
+    return await request.app.state.fp_audit.start(
+        settings,
+        base_url=f"http://127.0.0.1:{port}",
+        count=count,
+        names=payload.profiles,
+        busy_paths=busy,
+    )
+
+
+@router.post("/fp-audit/stop")
+async def fp_audit_stop(request: Request) -> dict:
+    return await request.app.state.fp_audit.stop()
+
+
+@router.post("/fp-audit/clear")
+async def fp_audit_clear() -> dict:
+    """Чистит историю проверок (например, после смены ключа или профилей)."""
+    await asyncio.to_thread(fp_audit.clear)
+    return {"ok": True, **fp_audit.snapshot()}
+
+
 @router.get("/profiles")
 async def profiles(request: Request) -> dict:
     """Профили: счётчики, папки и закреплённый за каждым прокси."""
@@ -86,6 +249,7 @@ async def profiles(request: Request) -> dict:
     for profile in store.list("active"):
         raw = mapping.get(profile.id)
         proxy = pool.find(raw)
+        history = warmup.history_entry(profile.id) or {}
         items.append(
             {
                 "name": profile.label,
@@ -93,9 +257,12 @@ async def profiles(request: Request) -> dict:
                 "proxy": proxy.masked() if proxy else None,
                 "proxy_status": statuses.get(proxy.raw) if proxy else None,
                 "proxy_missing": bool(raw and proxy is None),
+                "warmed_at": history.get("warmed_at"),
+                "warm_error": history.get("last_error"),
             }
         )
     state["items"] = items
+    state["unwarmed"] = sum(1 for item in items if not item["warmed_at"])
     return state
 
 
@@ -108,6 +275,14 @@ async def generate_profiles(payload: GenerateProfiles, request: Request) -> dict
         created = store.create_many(payload.count)
     except FileNotFoundError as exc:
         return {"ok": False, "error": str(exc)}
+    for profile in created:
+        # Новая папка с тем же именем = новый профиль: старые отметки,
+        # отпечаток и закрепление прокси от предыдущего профиля невалидны.
+        warmup.forget(profile.id)
+        profile_actions.forget(profile.id)
+        fingerprints.forget(profile.id)
+        ProxyAssignments().forget(profile.id)
+        await asyncio.to_thread(shardbrowser.delete_saved, settings, profile.id)
     await request.app.state.bus.log(
         None,
         f"Создано профилей: {len(created)} ({created[0].label} … {created[-1].label})",
@@ -121,9 +296,45 @@ async def generate_profiles(payload: GenerateProfiles, request: Request) -> dict
     }
 
 
+@router.delete("/profiles/{name}")
+async def delete_profile(name: str, request: Request) -> dict:
+    """Удаляет профиль из «Активных» вместе с папкой, куки и закреплением."""
+    settings = load_settings()
+    store = ProfileStore(settings)
+    target = next((item for item in store.list("active") if item.id == name), None)
+    if target is None:
+        return {"ok": False, "error": "Профиль не найден в «Активных»"}
+    sup = request.app.state.sup
+    if sup.state != "idle":
+        return {"ok": False, "error": "Сначала остановите прогон"}
+    if request.app.state.warmup.status().get("running"):
+        return {"ok": False, "error": "Идёт прогрев профилей — дождитесь завершения"}
+    if str(target.folder) in sup.busy_profile_paths():
+        return {"ok": False, "error": "Профиль занят потоком"}
+    if str(target.folder) in request.app.state.manual.busy_paths():
+        return {"ok": False, "error": "Профиль открыт в ручном режиме — закройте его"}
+    try:
+        removed = store.delete_active(name)
+    except (OSError, RuntimeError) as exc:
+        return {"ok": False, "error": f"Не удалось удалить папку профиля: {exc}"}
+    if removed is None:
+        return {"ok": False, "error": "Профиль не найден"}
+    fingerprints.forget(name)
+    warmup.forget(name)
+    profile_actions.forget(name)
+    sku_usage.forget_profile(name)
+    ProxyAssignments().forget(name)
+    await asyncio.to_thread(shardbrowser.delete_saved, settings, name)
+    await request.app.state.bus.log(
+        None, f"Профиль {name} удалён вместе с папкой и куки", "warn"
+    )
+    await request.app.state.bus.publish("profiles_changed", {"action": "delete", "name": name})
+    return {"ok": True, "profiles": store.state()}
+
+
 @router.get("/warmup")
 async def warmup_status(request: Request) -> dict:
-    return request.app.state.warmup.status()
+    return {**request.app.state.warmup.status(), "history": warmup.summary()}
 
 
 @router.post("/warmup/start")
@@ -136,7 +347,10 @@ async def warmup_start(payload: WarmupStart, request: Request) -> dict:
         }
     busy = supervisor.busy_profile_paths() | request.app.state.manual.busy_paths()
     return await request.app.state.warmup.start(
-        load_settings(), payload.count, busy_paths=busy
+        load_settings(),
+        payload.count,
+        busy_paths=busy,
+        force=payload.force,
     )
 
 

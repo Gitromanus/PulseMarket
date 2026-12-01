@@ -8,6 +8,8 @@ type ProfileRow = {
   proxy: string | null;
   proxy_status: string | null;
   proxy_missing: boolean;
+  warmed_at: string | null;
+  warm_error: string | null;
 };
 type ProfileStats = {
   active: number;
@@ -15,6 +17,7 @@ type ProfileStats = {
   done: number;
   noauth: number;
   busy: number;
+  unwarmed?: number;
   items?: ProfileRow[];
 };
 type ProxyRow = {
@@ -60,6 +63,83 @@ type ProxyCheckStatus = {
   items: ProxyCheckItem[];
 };
 
+type FpAuditItem = {
+  profile: string;
+  label: string;
+  visitor_id: string;
+  confidence: number | null;
+  incognito: boolean;
+  headless: boolean;
+  browser: string | null;
+  os: string | null;
+  device: string | null;
+  ip: string | null;
+  timezone: string | null;
+  screen: string | null;
+  cores: number | null;
+  memory: number | null;
+  webgl: string | null;
+  stable: boolean;
+  runs: number;
+  checked_at: string | null;
+  duplicate: boolean;
+  linked_profiles: string[];
+  attach?: boolean;
+  ads_profile?: string | null;
+};
+type FpAuditSummary = {
+  checked: number;
+  unique_visitors: number;
+  linked_groups: { visitor_id: string; profiles: string[] }[];
+  linked_profiles: string[];
+  low_confidence: string[];
+  incognito: string[];
+  headless: string[];
+  unstable: string[];
+  updated_at: string | null;
+};
+type FpAuditState = {
+  status: WarmupStatus;
+  items: FpAuditItem[];
+  summary: FpAuditSummary;
+};
+
+type CaptchaState = {
+  ok: boolean;
+  enabled: boolean;
+  balance: number | null;
+  currency: string;
+  error: string | null;
+};
+
+type AdsPowerState = {
+  ok: boolean;
+  reachable?: boolean;
+  key_ok?: boolean;
+  total?: number | null;
+  mapped?: number;
+  error?: string;
+};
+
+type AdsOpenItem = {
+  profile_id: string;
+  port: number;
+  ws: string;
+  browser?: string | null;
+  updated_at?: string;
+};
+
+type ProxyPlanItem = {
+  name: string;
+  assigned: boolean;
+  type?: "http" | "socks5";
+  host?: string;
+  port?: number;
+  user?: string;
+  password?: string;
+  line?: string;
+};
+
 type Props = {
   api: ApiClient;
   settings: Settings;
@@ -69,7 +149,7 @@ type Props = {
 
 export default function SettingsPage({ api, settings, onChange, onNotice }: Props) {
   const [section, setSection] = useState<
-    "general" | "proxies" | "profiles" | "browser" | "view"
+    "general" | "proxies" | "profiles" | "browser" | "captcha" | "view"
   >("general");
   const [busy, setBusy] = useState(false);
   const [profileStats, setProfileStats] = useState<ProfileStats | null>(null);
@@ -83,6 +163,15 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
   const [proxyBusy, setProxyBusy] = useState(false);
   const [ltStatus, setLtStatus] = useState<LtespaceStatus | null>(null);
   const [ltBusy, setLtBusy] = useState(false);
+  const [captchaStatus, setCaptchaStatus] = useState<CaptchaState | null>(null);
+  const [captchaBusy, setCaptchaBusy] = useState(false);
+  const [fpAudit, setFpAudit] = useState<FpAuditState | null>(null);
+  const [fpBusy, setFpBusy] = useState(false);
+  const [ads, setAds] = useState<AdsPowerState | null>(null);
+  const [adsBusy, setAdsBusy] = useState(false);
+  const [fpAttachBusy, setFpAttachBusy] = useState(false);
+  const [proxyPlan, setProxyPlan] = useState<ProxyPlanItem[] | null>(null);
+  const [proxyPlanBusy, setProxyPlanBusy] = useState(false);
 
   const loadProfileStats = async () => {
     try {
@@ -116,13 +205,53 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
     }
   };
 
+  const loadFpAudit = async () => {
+    try {
+      setFpAudit(await api.get<FpAuditState>("/api/browser/fp-audit"));
+    } catch {
+      /* проверка отпечатков не критична для работы настроек */
+    }
+  };
+
   useEffect(() => {
     void loadProfileStats();
     void loadWarmup();
     void loadProxyCheck();
     void loadProxies();
+    void loadFpAudit();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api]);
+
+  useEffect(() => {
+    // ShardBrowser выпилен из настроек: старый сохранённый провайдер
+    // переводим на Camoufox, чтобы select не оставался пустым.
+    if (settings.browser.provider === "shardx") {
+      onChange({
+        ...settings,
+        browser: { ...settings.browser, provider: "camoufox" },
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!fpAudit?.status.running) return;
+    let alive = true;
+    const timer = window.setInterval(async () => {
+      try {
+        const next = await api.get<FpAuditState>("/api/browser/fp-audit");
+        if (!alive) return;
+        setFpAudit(next);
+      } catch {
+        /* ядро перезапускается — попробуем на следующем тике */
+      }
+    }, 2000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fpAudit?.status.running, api]);
 
   useEffect(() => {
     if (!warmup?.running) return;
@@ -208,12 +337,43 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
     key: K,
     value: Settings["ltespace"][K],
   ) => onChange({ ...settings, ltespace: { ...settings.ltespace, [key]: value } });
+  const setCaptcha = <K extends keyof Settings["captcha"]>(
+    key: K,
+    value: Settings["captcha"][K],
+  ) => onChange({ ...settings, captcha: { ...settings.captcha, [key]: value } });
+  const setFingerprint = <K extends keyof Settings["fingerprint"]>(
+    key: K,
+    value: Settings["fingerprint"][K],
+  ) => onChange({ ...settings, fingerprint: { ...settings.fingerprint, [key]: value } });
   const setQuick = <K extends keyof Settings["general"]["quick_actions"]>(
     key: K,
     value: Settings["general"]["quick_actions"][K],
   ) => setGeneral("quick_actions", { ...settings.general.quick_actions, [key]: value });
 
-  const startWarmup = async () => {
+  const deleteProfile = async (name: string) => {
+    if (
+      !window.confirm(
+        `Удалить профиль «${name}»? Папка с куки, кэшем и отпечатком будет удалена безвозвратно.`,
+      )
+    ) {
+      return;
+    }
+    try {
+      const result = await api.delete<{ ok: boolean; error?: string }>(
+        `/api/browser/profiles/${encodeURIComponent(name)}`,
+      );
+      if (!result.ok) {
+        onNotice(result.error ?? "Не удалось удалить профиль");
+        return;
+      }
+      onNotice(`Профиль ${name} удалён`);
+      await loadProfileStats();
+    } catch (error) {
+      onNotice(String(error).replace("Error: ", ""));
+    }
+  };
+
+  const startWarmup = async (force = false) => {
     const count = Math.max(1, Math.min(500, Number(warmCount) || 0));
     try {
       const result = await api.post<{
@@ -221,7 +381,7 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
         error?: string;
         total?: number;
         status?: WarmupStatus;
-      }>("/api/browser/warmup/start", { count });
+      }>("/api/browser/warmup/start", { count, force });
       if (!result.ok) {
         onNotice(result.error ?? "Не удалось запустить прогрев");
         return;
@@ -411,6 +571,22 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
     }
   };
 
+  const loadCaptcha = async () => {
+    if (!settings.captcha.api_key.trim()) {
+      onNotice("Сначала сохраните API-ключ 2Captcha");
+      return;
+    }
+    setCaptchaBusy(true);
+    try {
+      await api.put("/api/settings", settings);
+      setCaptchaStatus(await api.get<CaptchaState>("/api/captcha/balance"));
+    } catch (error) {
+      onNotice(String(error).replace("Error: ", ""));
+    } finally {
+      setCaptchaBusy(false);
+    }
+  };
+
   const syncLtespace = async () => {
     setLtBusy(true);
     try {
@@ -493,8 +669,152 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
     }
   };
 
-  const testBrowser = async () => {
-    onNotice("Запускаем браузер…");
+  const auditFingerprints = async () => {
+    try {
+      const result = await api.get<{
+        profiles: number;
+        unique_seeds: number;
+        duplicate_gpu: Record<string, number>;
+        duplicate_screens: Record<string, number>;
+      }>("/api/browser/fingerprints");
+      const gpuDup = Object.keys(result.duplicate_gpu ?? {}).length;
+      const screenDup = Object.keys(result.duplicate_screens ?? {}).length;
+      onNotice(
+        `Отпечатки: профилей ${result.profiles}, уникальных seed ${result.unique_seeds}` +
+          (gpuDup ? ` · совпадений GPU ${gpuDup}` : " · GPU уникальны") +
+          (screenDup ? ` · экранов ${screenDup}` : " · экраны уникальны"),
+      );
+    } catch (error) {
+      onNotice(String(error).replace("Error: ", ""));
+    }
+  };
+
+  const checkAdsPower = async () => {
+    setAdsBusy(true);
+    try {
+      // Ключ из формы должен попасть в settings.json — страница статуса
+      // читает сохранённые настройки.
+      await api.put("/api/settings", settings);
+      const state = await api.get<AdsPowerState>("/api/browser/adspower");
+      setAds(state);
+      onNotice(
+        state.ok
+          ? `AdsPower ок · профилей в аккаунте ${state.total ?? "?"} · связано ${state.mapped ?? 0}`
+          : (state.error ?? "AdsPower недоступен"),
+      );
+    } catch (error) {
+      onNotice(String(error).replace("Error: ", ""));
+    } finally {
+      setAdsBusy(false);
+    }
+  };
+
+  const attachFpAudit = async () => {
+    setFpAttachBusy(true);
+    try {
+      const open = await api.get<{ items: AdsOpenItem[] }>("/api/browser/adspower/open");
+      if (!open.items.length) {
+        onNotice(
+          "Открытых профилей AdsPower нет: откройте профиль в AdsPower (кнопка «Открыть») и оставьте окно открытым",
+        );
+        return;
+      }
+      const results: string[] = [];
+      for (const target of open.items) {
+        try {
+          const result = await api.post<{
+            ok: boolean;
+            error?: string;
+            item?: { profile?: string; visitor_id?: string; ip?: string };
+          }>("/api/browser/fp-audit/attach", { profile_id: target.profile_id });
+          results.push(
+            result.ok
+              ? `${target.profile_id}: ${result.item?.visitor_id ?? "—"} · ${result.item?.ip ?? "—"}`
+              : `${target.profile_id}: ${result.error ?? "ошибка"}`,
+          );
+        } catch (error) {
+          results.push(`${target.profile_id}: ${String(error).replace("Error: ", "")}`);
+        }
+      }
+      await loadFpAudit();
+      onNotice(`AdsPower: ${results.join(" · ")}`);
+    } catch (error) {
+      onNotice(String(error).replace("Error: ", ""));
+    } finally {
+      setFpAttachBusy(false);
+    }
+  };
+
+  const loadProxyPlan = async () => {
+    setProxyPlanBusy(true);
+    try {
+      const result = await api.get<{ items: ProxyPlanItem[] }>("/api/browser/proxy-plan");
+      setProxyPlan(result.items);
+    } catch (error) {
+      onNotice(String(error).replace("Error: ", ""));
+    } finally {
+      setProxyPlanBusy(false);
+    }
+  };
+
+  const copyText = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotice("Скопировано в буфер обмена");
+    } catch {
+      onNotice(`Не удалось скопировать. Значение: ${text}`);
+    }
+  };
+
+  const startFpAudit = async () => {
+    setFpBusy(true);
+    try {
+      const result = await api.post<{ ok: boolean; error?: string; total?: number }>(
+        "/api/browser/fp-audit/start",
+        {
+          count: settings.fingerprint.audit_limit,
+          api_key: settings.fingerprint.api_key,
+        },
+      );
+      onNotice(
+        result.ok
+          ? `Проверка через Fingerprint запущена: ${result.total ?? ""} профилей`
+          : (result.error ?? "Не удалось запустить проверку"),
+      );
+      await loadFpAudit();
+    } catch (error) {
+      onNotice(String(error).replace("Error: ", ""));
+    } finally {
+      setFpBusy(false);
+    }
+  };
+
+  const stopFpAudit = async () => {
+    setFpBusy(true);
+    try {
+      await api.post("/api/browser/fp-audit/stop");
+      await loadFpAudit();
+    } catch (error) {
+      onNotice(String(error).replace("Error: ", ""));
+    } finally {
+      setFpBusy(false);
+    }
+  };
+
+  const clearFpAudit = async () => {
+    setFpBusy(true);
+    try {
+      await api.post("/api/browser/fp-audit/clear");
+      await loadFpAudit();
+      onNotice("История проверок отпечатков очищена");
+    } catch (error) {
+      onNotice(String(error).replace("Error: ", ""));
+    } finally {
+      setFpBusy(false);
+    }
+  };
+
+  const testBrowser = async () => {    onNotice("Запускаем браузер…");
     try {
       const result = await api.post<{
         ok: boolean;
@@ -569,6 +889,12 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
         >
           Браузер
         </button>
+        <button
+          className={section === "captcha" ? "subtab active" : "subtab"}
+          onClick={() => setSection("captcha")}
+        >
+          2Captcha
+        </button>
         <button className={section === "view" ? "subtab active" : "subtab"} onClick={() => setSection("view")}>
           Просмотр
         </button>
@@ -580,22 +906,9 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
 
       {section !== "view" ? (
         <div className="grid">
-          {(section === "general" || section === "proxies") && (
+          {section === "proxies" && (
           <fieldset className="panel">
-            <legend>{section === "proxies" ? "Прокси" : "Доступы и файлы"}</legend>
-            {section === "general" && (
-              <>
-                <Field label="Ключ FingerPrint">
-                  <input
-                    value={settings.general.fingerprint_key}
-                    onChange={(e) => setGeneral("fingerprint_key", e.target.value)}
-                    placeholder="используется только CDP-провайдерами"
-                  />
-                </Field>
-              </>
-            )}
-            {section === "proxies" && (
-              <>
+            <legend>Прокси</legend>
             <Field label="Файл прокси (.txt)" hint="построчно: socks5://user:pass@ip:port">
               <input
                 value={settings.general.proxies_file}
@@ -874,8 +1187,6 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
                 </div>
               )}
             </div>
-              </>
-            )}
           </fieldset>
           )}
 
@@ -896,7 +1207,7 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
               <span className="field-label">Сейчас в «Активных»</span>
               <div className="hint-block">
                 {profileStats
-                  ? `${profileStats.active} профилей · новых ${profileStats.new} · занято ${profileStats.busy} · ` +
+                  ? `${profileStats.active} профилей · к прогреву ${profileStats.unwarmed ?? profileStats.new} · занято ${profileStats.busy} · ` +
                     `отработано ${profileStats.done} · безакк ${profileStats.noauth}`
                   : "…"}
               </div>
@@ -921,7 +1232,7 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
               </span>
             </div>
             <div className="field">
-              <span className="field-label">Прогрев новых профилей</span>
+              <span className="field-label">Прогрев профилей</span>
               <div className="input-row">
                 <input
                   type="number"
@@ -929,14 +1240,24 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
                   max={500}
                   value={warmCount}
                   onChange={(e) => setWarmCount(Number(e.target.value))}
+                  title="Сколько профилей прогреть за раз"
                 />
                 <button
                   className="btn"
                   type="button"
-                  onClick={startWarmup}
-                  disabled={Boolean(warmup?.running) || profileStats?.new === 0}
+                  onClick={() => void startWarmup(false)}
+                  disabled={Boolean(warmup?.running) || (profileStats?.unwarmed ?? 0) === 0}
                 >
-                  Прогреть
+                  Прогреть непрогретые
+                </button>
+                <button
+                  className="btn"
+                  type="button"
+                  onClick={() => void startWarmup(true)}
+                  disabled={Boolean(warmup?.running)}
+                  title="Прогреть заново даже те профили, что прогреты недавно"
+                >
+                  Прогреть заново
                 </button>
                 {warmup?.running && (
                   <button className="btn danger" type="button" onClick={stopWarmup}>
@@ -945,10 +1266,30 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
                 )}
               </div>
               <span className="field-hint">
-                По очереди открывает новые профили на Ozon (главная + поиск), чтобы появились
-                куки. Каждый профиль идёт через свой закреплённый прокси. Идёт только при
-                остановленном прогоне, примерно 20–40 сек на профиль.
+                Открывает профили на Ozon (главная, 1–2 поиска, карточка товара), чтобы появились
+                куки и история. Работает в {Math.max(1, settings.general.threads)} поток(а) — как
+                задано в «Основных», но не больше свободных прокси. Каждый профиль идёт через свой
+                закреплённый прокси; прогресс — ниже. Идёт только при остановленном прогоне,
+                примерно 40–70 сек на профиль. Повторно профиль не греется, пока не пройдёт порог
+                ниже.
               </span>
+              <div className="input-row" style={{ marginTop: 8 }}>
+                <span className="field-label" style={{ margin: 0 }}>
+                  Повторный прогрев через
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={365}
+                  style={{ maxWidth: 80 }}
+                  value={settings.general.warmup_repeat_days}
+                  onChange={(e) => setGeneral("warmup_repeat_days", Number(e.target.value))}
+                  title="Дней до повторного прогрева (0 — каждый раз)"
+                />
+                <span className="field-hint" style={{ margin: 0 }}>
+                  дней (0 — греть каждый раз)
+                </span>
+              </div>
               {warmup && (warmup.running || warmup.done + warmup.failed > 0) && (
                 <div className="hint-block">
                   {warmup.running ? "Идёт прогрев" : "Прогрев завершён"}:{" "}
@@ -966,15 +1307,20 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
                   <thead>
                     <tr>
                       <th>Профиль</th>
-                      <th>Состояние</th>
+                      <th>Прогрет</th>
                       <th>Прокси</th>
+                      <th />
                     </tr>
                   </thead>
                   <tbody>
                     {profileRows.map((row) => (
                       <tr key={row.name}>
                         <td>{row.name}</td>
-                        <td>{row.new ? "новый" : "прогрет"}</td>
+                        <td
+                          title={row.warm_error ? `Последняя ошибка: ${row.warm_error}` : undefined}
+                        >
+                          {row.warmed_at ? row.warmed_at : "нет"}
+                        </td>
                         <td>
                           {row.proxy
                             ? `${row.proxy} · ${proxyStatusLabel(row.proxy_status)}`
@@ -982,11 +1328,21 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
                               ? "прокси удалён из пула"
                               : "не закреплён"}
                         </td>
+                        <td>
+                          <button
+                            className="btn small danger"
+                            type="button"
+                            title="Удалить профиль вместе с папкой и куки"
+                            onClick={() => void deleteProfile(row.name)}
+                          >
+                            Удалить
+                          </button>
+                        </td>
                       </tr>
                     ))}
                     {!profileRows.length && (
                       <tr>
-                        <td colSpan={3} className="muted">
+                        <td colSpan={4} className="muted">
                           Профилей пока нет
                         </td>
                       </tr>
@@ -1098,7 +1454,101 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
           </fieldset>
           )}
 
+          {section === "captcha" && (
+          <fieldset className="panel">
+            <legend>2Captcha — решение капчи-пазла</legend>
+            <Toggle
+              label="Решать капчу Ozon автоматически"
+              value={settings.captcha.enabled}
+              onChange={(v) => setCaptcha("enabled", v)}
+            />
+            <Field
+              label="API-ключ"
+              hint="2captcha.com → Настройки → API. Ключ хранится в settings.json и наружу не отдаётся."
+            >
+              <input
+                type="password"
+                value={settings.captcha.api_key}
+                onChange={(e) => setCaptcha("api_key", e.target.value)}
+                placeholder="ключ 2Captcha"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </Field>
+            <div className="row3">
+              <Field label="Ждать решение, сек" hint="30–600">
+                <input
+                  type="number"
+                  min={30}
+                  max={600}
+                  value={settings.captcha.solve_timeout_sec}
+                  onChange={(e) =>
+                    setCaptcha(
+                      "solve_timeout_sec",
+                      Math.max(30, Math.min(600, Number(e.target.value) || 30)),
+                    )
+                  }
+                />
+              </Field>
+              <Field label="Интервал опроса, сек" hint="2–30, 2Captcha рекомендует 5">
+                <input
+                  type="number"
+                  min={2}
+                  max={30}
+                  value={settings.captcha.poll_interval_sec}
+                  onChange={(e) =>
+                    setCaptcha(
+                      "poll_interval_sec",
+                      Math.max(2, Math.min(30, Number(e.target.value) || 5)),
+                    )
+                  }
+                />
+              </Field>
+              <Field label="Попыток на капчу" hint="1–5, каждая попытка платная">
+                <input
+                  type="number"
+                  min={1}
+                  max={5}
+                  value={settings.captcha.attempts}
+                  onChange={(e) =>
+                    setCaptcha(
+                      "attempts",
+                      Math.max(1, Math.min(5, Number(e.target.value) || 1)),
+                    )
+                  }
+                />
+              </Field>
+            </div>
+            <div className="input-row">
+              <button
+                className="btn"
+                type="button"
+                onClick={loadCaptcha}
+                disabled={captchaBusy || !settings.captcha.api_key.trim()}
+              >
+                {captchaBusy ? "Проверка…" : "Проверить баланс"}
+              </button>
+            </div>
+            {captchaStatus && (
+              <div className="hint-block">
+                {captchaStatus.ok
+                  ? `2Captcha доступен · баланс ${captchaStatus.balance ?? 0} ${captchaStatus.currency}`
+                  : `2Captcha: ${captchaStatus.error ?? "недоступен"}`}
+              </div>
+            )}
+            <div className="hint-block">
+              Когда Ozon показывает пазл, приложение снимает фон и фрагмент со страницы
+              и отправляет их в 2Captcha методом Drag &amp; Drop. Сервис возвращает центр
+              фрагмента, а приложение двигает ползунок, сверяя фактическое положение.
+              Работает и при прогреве профилей, и в обычных прогонах. Одна задача стоит
+              примерно $0.001. Если решить не удалось, приложение ведёт себя как раньше:
+              ждёт оператора или меняет IP по настройке LTESpace.
+            </div>
+          </fieldset>
+          )}
+
           {section === "browser" && (
+          <>
           <fieldset className="panel">
             <legend>Браузер</legend>
             <Field label="Провайдер">
@@ -1107,13 +1557,78 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
                 onChange={(e) => setBrowser("provider", e.target.value as Settings["browser"]["provider"])}
               >
                 <option value="vanilla">Playwright Chromium (отладка)</option>
-                <option value="camoufox">Camoufox (open-source антидетект)</option>
-                <option value="cdp">Antidetect по CDP (Dolphin/AdsPower/Octo)</option>
+                <option value="adspower">AdsPower (Local API)</option>
+                <option value="camoufox">Camoufox (Firefox, бесплатный)</option>
+                <option value="cdp">Antidetect по CDP (Dolphin/GoLogin/Octo)</option>
               </select>
             </Field>
-            <Field label="CDP endpoint" hint="для провайдера cdp">
-              <input value={settings.browser.cdp_endpoint} onChange={(e) => setBrowser("cdp_endpoint", e.target.value)} />
-            </Field>
+            {settings.browser.provider === "cdp" && (
+              <Field label="CDP endpoint" hint="для провайдера cdp">
+                <input value={settings.browser.cdp_endpoint} onChange={(e) => setBrowser("cdp_endpoint", e.target.value)} />
+              </Field>
+            )}
+            {settings.browser.provider === "adspower" && (
+              <>
+                <Field label="AdsPower Local API" hint="по умолчанию http://127.0.0.1:50325">
+                  <input
+                    value={settings.browser.adspower_api}
+                    onChange={(e) => setBrowser("adspower_api", e.target.value)}
+                  />
+                </Field>
+                <Field
+                  label="AdsPower API key"
+                  hint="AdsPower → Настройки → API (Local API) → включить и скопировать ключ"
+                >
+                  <input
+                    type="password"
+                    value={settings.browser.adspower_key}
+                    onChange={(e) => setBrowser("adspower_key", e.target.value)}
+                  />
+                </Field>
+                <div className="row3">
+                  <Field label="Группа AdsPower" hint="0 — без группы">
+                    <input
+                      value={settings.browser.adspower_group}
+                      onChange={(e) => setBrowser("adspower_group", e.target.value)}
+                    />
+                  </Field>
+                  <Field label="Префикс имени" hint="отличает профили приложения в AdsPower">
+                    <input
+                      value={settings.browser.adspower_prefix}
+                      onChange={(e) => setBrowser("adspower_prefix", e.target.value)}
+                    />
+                  </Field>
+                </div>
+                <div className="input-row">
+                  <button className="btn" onClick={checkAdsPower} type="button" disabled={adsBusy}>
+                    {adsBusy ? "Проверка…" : "Проверить AdsPower"}
+                  </button>
+                </div>
+                {ads && (
+                  <div className="hint-block">
+                    {ads.ok
+                      ? `AdsPower доступен · профилей в аккаунте ${ads.total ?? "—"} · связано с приложением ${ads.mapped ?? 0}`
+                      : (ads.error ?? "AdsPower недоступен")}
+                  </div>
+                )}
+                <div className="hint-block">
+                  Каждый профиль приложения = отдельный профиль AdsPower: он создаётся
+                  автоматически, получает прокси из пула, а отпечаток (canvas, WebGL, шрифты,
+                  TLS) генерирует AdsPower. Показ/скрытие окна недоступно — окном управляет
+                  AdsPower.
+                </div>
+              </>
+            )}
+            {settings.browser.provider === "camoufox" && (
+              <div className="hint-block">
+                Camoufox — патченный Firefox с подменой отпечатка в C++ и GeoIP под
+                прокси. Бесплатный, без ключа и лимита профилей. Первый запуск скачивает
+                движок (~1.3 ГБ). Отпечаток генерируется один раз и хранится в
+                папке профиля (<code>camoufox/fingerprint.json</code>), чтобы не меняться
+                между запусками. Установка: <code>pip install "camoufox[geoip]"</code>,
+                затем <code>python -m camoufox fetch</code>.
+              </div>
+            )}
             <Field
               label="Движок браузера"
               hint="auto — установленный Chrome, иначе Chromium (меньше отпечатков)"
@@ -1132,41 +1647,257 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
               <Field label="Локаль">
                 <input value={settings.browser.locale} onChange={(e) => setBrowser("locale", e.target.value)} />
               </Field>
-              <Field label="Часовой пояс" hint="пусто — системный (как у ОС и IP)">
+              <Field label="Часовой пояс" hint="пусто — по городу прокси, затем системный">
                 <input
                   value={settings.browser.timezone}
                   placeholder="системный"
                   onChange={(e) => setBrowser("timezone", e.target.value)}
                 />
               </Field>
-              <Field label="Headless">
+              <Field
+                label="Без окна (headless)"
+                hint="окно скрыто, задания выполняются; открыть его можно кликом по превью потока"
+              >
                 <button
                   type="button"
                   role="switch"
                   aria-checked={settings.browser.headless}
                   className={settings.browser.headless ? "switch on" : "switch"}
                   onClick={() => setBrowser("headless", !settings.browser.headless)}
-                  title="Показывать окно браузера"
+                  title="Скрывать окно браузера (открывается кликом по превью)"
                 >
                   <i />
                 </button>
               </Field>
             </div>
-            <Toggle
-              label="Открывать браузер в потоках"
-              value={settings.browser.enabled}
-              onChange={(v) => setBrowser("enabled", v)}
-            />
             <Field label="Проверочная страница" hint="M2: сюда ходит поток при включённом браузере">
               <input
                 value={settings.browser.check_url}
                 onChange={(e) => setBrowser("check_url", e.target.value)}
               />
             </Field>
-            <button className="btn" onClick={testBrowser} type="button">
-              Проверить браузер
-            </button>
+            <div className="input-row">
+              <button className="btn" onClick={testBrowser} type="button">
+                Проверить браузер
+              </button>
+              <button className="btn ghost" onClick={auditFingerprints} type="button">
+                Аудит отпечатков
+              </button>
+            </div>
           </fieldset>
+
+          <fieldset className="panel">
+            <legend>Проверка через Fingerprint.com</legend>
+            <Field
+              label="Public API key"
+              hint="dashboard.fingerprint.com → API Keys → ключ типа Public. Origin http://127.0.0.1 должен быть разрешён."
+            >
+              <input
+                value={settings.fingerprint.api_key}
+                placeholder="например, jXqRyNfRJhhI7li3qodj"
+                spellCheck={false}
+                onChange={(e) => setFingerprint("api_key", e.target.value)}
+              />
+            </Field>
+            <Field
+              label="Профилей за проверку"
+              hint="по одному браузеру подряд, как прогрев: 1 профиль ≈ 5–15 с"
+            >
+              <input
+                type="number"
+                min={1}
+                max={50}
+                value={settings.fingerprint.audit_limit}
+                onChange={(e) =>
+                  setFingerprint("audit_limit", Math.max(1, Math.min(50, Number(e.target.value) || 1)))
+                }
+              />
+            </Field>
+            <div className="input-row">
+              <button
+                className="btn primary"
+                onClick={startFpAudit}
+                type="button"
+                disabled={fpBusy || Boolean(fpAudit?.status.running) || !settings.fingerprint.api_key.trim()}
+              >
+                {fpAudit?.status.running ? "Проверка идёт…" : "Проверить отпечатки"}
+              </button>
+              {fpAudit?.status.running && (
+                <button className="btn ghost" onClick={stopFpAudit} type="button" disabled={fpBusy}>
+                  Остановить
+                </button>
+              )}
+              {fpAudit?.items.length ? (
+                <button className="btn ghost" onClick={clearFpAudit} type="button" disabled={fpBusy}>
+                  Очистить историю
+                </button>
+              ) : null}
+              <button
+                className="btn ghost"
+                onClick={attachFpAudit}
+                type="button"
+                disabled={fpAttachBusy}
+                title="Проверить все открытые профили AdsPower (работает и на Free)"
+              >
+                {fpAttachBusy ? "Подключение…" : "Проверить открытые AdsPower"}
+              </button>
+            </div>
+
+            <div className="hint-block">
+              Кнопка «Проверить открытые AdsPower» не требует Local API: она находит
+              у запущенных профилей отладочный порт (SunBrowser пишет его в
+              DevToolsActivePort) и проверяет их по очереди через CDP. Работает и на
+              Free, но только для профилей, открытых вручную.
+            </div>
+
+            <div className="input-row">
+              <button className="btn ghost" onClick={loadProxyPlan} type="button" disabled={proxyPlanBusy}>
+                {proxyPlanBusy ? "Загрузка…" : "Прокси для профилей (AdsPower)"}
+              </button>
+            </div>
+            {proxyPlan && (
+              <div className="table-wrap" style={{ maxHeight: 240 }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Профиль</th>
+                      <th>Тип</th>
+                      <th>Хост</th>
+                      <th>Порт</th>
+                      <th>Логин</th>
+                      <th>Пароль</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {proxyPlan.map((item) => (
+                      <tr key={item.name}>
+                        <td>{item.name}</td>
+                        {item.assigned ? (
+                          <>
+                            <td className="mono">{item.type}</td>
+                            <td className="mono">{item.host}</td>
+                            <td className="mono">{item.port}</td>
+                            <td className="mono">{item.user || "—"}</td>
+                            <td className="mono">{item.password || "—"}</td>
+                            <td>
+                              <button
+                                className="btn ghost"
+                                type="button"
+                                onClick={() => copyText(item.line ?? "")}
+                              >
+                                Копировать
+                              </button>
+                            </td>
+                          </>
+                        ) : (
+                          <td colSpan={6} className="mono">
+                            прокси не закреплён
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <div className="hint-block">
+              На Free-тарифе Local API закрыт, поэтому прокси в AdsPower задаётся
+              вручную — но один раз на профиль: адрес LTESpace при ротации IP не
+              меняется. Скопируй строку «хост:порт:логин:пароль» и вставь в карточку
+              профиля AdsPower (Прокси). На платном тарифе этот шаг не нужен:
+              приложение создаёт профиль сразу с прокси из пула.
+            </div>
+
+            {fpAudit?.status.running && (
+              <div className="hint-block">
+                Проверка: {fpAudit.status.done} из {fpAudit.status.total}
+                {fpAudit.status.failed ? ` · ошибок ${fpAudit.status.failed}` : ""}
+                {fpAudit.status.current ? ` · сейчас ${fpAudit.status.current}` : ""}
+              </div>
+            )}
+
+            {fpAudit && fpAudit.summary.checked > 0 && (
+              <>
+                <div className="hint-block">
+                  Проверено {fpAudit.summary.checked} · уникальных visitorId{" "}
+                  {fpAudit.summary.unique_visitors} · связанных групп{" "}
+                  {fpAudit.summary.linked_groups.length}
+                  {fpAudit.summary.low_confidence.length
+                    ? ` · низкая уверенность у ${fpAudit.summary.low_confidence.length}`
+                    : ""}
+                  {fpAudit.summary.unstable.length
+                    ? ` · visitorId менялся у ${fpAudit.summary.unstable.length}`
+                    : ""}
+                </div>
+                {fpAudit.summary.linked_groups.length > 0 && (
+                  <div className="hint-block">
+                    Один visitorId у профилей:{" "}
+                    {fpAudit.summary.linked_groups
+                      .map((group) => group.profiles.join(" = "))
+                      .join("; ")}{" "}
+                    — Fingerprint считает их одним устройством. Vanilla-подмена не меняет
+                    WebGL-параметры, набор шрифтов и TLS — это общие сигналы одной машины.
+                    Для полной изоляции нужен cdp-провайдер (Dolphin/AdsPower/GoLogin/Octo)
+                    с отдельным профилем на каждый аккаунт.
+                  </div>
+                )}
+                <div className="table-wrap" style={{ maxHeight: 260 }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Профиль</th>
+                        <th>visitorId</th>
+                        <th>Уверенность</th>
+                        <th>IP</th>
+                        <th>Браузер</th>
+                        <th>Флаги</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {fpAudit.items.map((item) => (
+                        <tr key={item.profile}>
+                          <td>
+                            {item.label}
+                            {item.runs > 1 ? (
+                              <span className="err-text">×{item.runs}</span>
+                            ) : null}
+                          </td>
+                          <td className="mono" title={item.visitor_id}>
+                            {item.visitor_id ? `${item.visitor_id.slice(0, 12)}…` : "—"}
+                          </td>
+                          <td className="mono">
+                            {item.confidence == null ? "—" : item.confidence.toFixed(2)}
+                          </td>
+                          <td className="mono">{item.ip ?? "—"}</td>
+                          <td className="mono">{item.browser ?? "—"}</td>
+                          <td>
+                            {item.attach && <span className="tag">AdsPower</span>}{" "}
+                            {item.duplicate && <span className="tag err">связан</span>}{" "}
+                            {item.incognito && <span className="tag err">incognito</span>}{" "}
+                            {item.headless && <span className="tag err">headless</span>}{" "}
+                            {!item.stable && <span className="tag err">ID менялся</span>}{" "}
+                            {!item.duplicate &&
+                              !item.incognito &&
+                              !item.headless &&
+                              item.stable && <span className="tag ok">ок</span>}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+
+            <div className="hint-block">
+              Fingerprint — независимый детектор: он не подменяет отпечаток, а проверяет,
+              склеиваются ли профили в один visitorId. Повторная проверка того же профиля
+              должна давать тот же ID; совпадение ID у разных профилей — признак утечки
+              canvas/WebGL/шрифтов или общего прокси.
+            </div>
+          </fieldset>
+          </>
           )}
         </div>
       ) : (
@@ -1200,11 +1931,6 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
               value={settings.view.compare_pct}
               onChange={(v) => setView("compare_pct", v)}
             />
-            <Percent
-              label="Лайк отзыва"
-              value={settings.view.review_like_pct}
-              onChange={(v) => setView("review_like_pct", v)}
-            />
           </fieldset>
 
           <fieldset className="panel">
@@ -1213,11 +1939,33 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
               <input
                 type="number"
                 min={1}
-                max={20}
+                max={50}
                 value={settings.view.max_search_pages}
                 onChange={(e) => setView("max_search_pages", Number(e.target.value))}
               />
             </Field>
+
+            <Toggle
+              label="Догружать глубокие позиции через API"
+              value={settings.view.deep_position_api}
+              onChange={(v) => setView("deep_position_api", v)}
+            />
+            <div className="hint-block">
+              После первых экранов прокрутки бот догружает выдачу тем же запросом,
+              который использует бесконечный скролл Ozon. Выключено — только
+              обычная прокрутка: позиции глубже ~150 останутся неизвестными.
+            </div>
+
+            <Toggle
+              label="Карточка по прямой ссылке, если товара нет в выдаче"
+              value={settings.view.direct_card_on_missing}
+              onChange={(v) => setView("direct_card_on_missing", v)}
+            />
+            <div className="hint-block">
+              Ozon может не показывать товар в поиске из-за региона или лимита
+              выдачи. С включённой опцией прогон откроет карточку из задания и
+              выполнит лайк/корзину, но позиция останется неизвестной.
+            </div>
 
             <Range
               label="Время на карточке товара, сек"

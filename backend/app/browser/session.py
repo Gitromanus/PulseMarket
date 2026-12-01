@@ -23,6 +23,10 @@ class BrowserSession:
     visible: bool = True
     closing: bool = False
     fingerprint: str = ""
+    # id профиля во внешнем движке (AdsPower user_id) — нужен для остановки.
+    external_id: str = ""
+    # CDP-адрес внешнего браузера: по порту находим его процесс и окно.
+    cdp_endpoint: str = ""
     _pids: list[int] = field(default_factory=list)
 
     def refresh_window(self) -> int | None:
@@ -34,18 +38,41 @@ class BrowserSession:
         if self.hwnd and win_window.is_window(self.hwnd):
             return self.hwnd
         self.hwnd = None
-        for pid in [self.pid, *self._pids]:
-            if not pid:
-                continue
-            candidate = win_window.find_browser_hwnd(pid)
-            if candidate:
-                self.hwnd = candidate
-                return candidate
+        pids = [self.pid, *self._pids]
+        if self.cdp_endpoint:
+            # Внешний антидетект-браузер живёт своим процессом: PID берём по
+            # порту CDP, иначе окно невозможно показать по клику.
+            try:
+                from urllib.parse import urlsplit
+
+                port = urlsplit(self.cdp_endpoint).port
+            except ValueError:
+                port = None
+            if port:
+                pids.extend(win_window.find_pids_by_debug_port(port))
+        def find(candidates: list[int]) -> int | None:
+            for pid in dict.fromkeys(candidates):
+                if not pid:
+                    continue
+                candidate = win_window.find_browser_hwnd(pid)
+                if candidate:
+                    self.hwnd = candidate
+                    if self.pid is None:
+                        self.pid = pid
+                    if pid not in self._pids:
+                        self._pids.append(pid)
+                    return candidate
+            return None
+
+        if find(pids):
+            return self.hwnd
+        # Camoufox запускается без CDP-порта, но с путём профиля в командной
+        # строке — по нему находим процесс Firefox и его окно.
+        if find(win_window.find_pids_by_marker(str(self.profile.folder))):
+            return self.hwnd
         return self.hwnd
 
     def set_visible(self, visible: bool) -> bool:
-        if self.external:
-            return False
         self.refresh_window()
         if not self.hwnd:
             return False

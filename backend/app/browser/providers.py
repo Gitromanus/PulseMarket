@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import sys
@@ -40,7 +41,12 @@ class ProviderError(RuntimeError):
 class BrowserProvider(Protocol):
     kind: str
 
-    async def open(self, profile: Profile, proxy: Proxy | None) -> BrowserSession: ...
+    async def open(
+        self,
+        profile: Profile,
+        proxy: Proxy | None,
+        timezone: str | None = None,
+    ) -> BrowserSession: ...
 
     async def close(self, session: BrowserSession) -> None: ...
 
@@ -163,16 +169,25 @@ class VanillaProvider:
     def __init__(self, settings: BrowserSettings) -> None:
         self.settings = settings
 
-    async def open(self, profile: Profile, proxy: Proxy | None) -> BrowserSession:
+    async def open(
+        self,
+        profile: Profile,
+        proxy: Proxy | None,
+        timezone: str | None = None,
+    ) -> BrowserSession:
         clear_stale_service_workers(profile.folder)
         pw = await get_playwright()
         device = device_for(profile.id)
         options: dict[str, Any] = {
             "headless": self.settings.headless,
             "locale": self.settings.locale,
-            # --test-type отключает жёлтый инфобар «неподдерживаемый флаг»
-            # (сайту этот флаг не виден).
-            "args": ["--test-type"],
+            # WebRTC не должен ходить мимо прокси: иначе реальный IP утекает
+            # через STUN даже при рабочем HTTP-прокси.
+            "args": [
+                "--test-type",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+            ],
             **device.playwright(),
         }
         if engine_name() == "playwright":
@@ -184,6 +199,8 @@ class VanillaProvider:
                 "--no-first-run",
                 "--no-default-browser-check",
                 f"--lang={self.settings.locale}",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--webrtc-ip-handling-policy=disable_non_proxied_udp",
             ]
             options["ignore_default_args"] = [
                 "--enable-automation",
@@ -203,9 +220,11 @@ class VanillaProvider:
         # добавляет этот флаг сам, поэтому включаем песочницу для обоих движков.
         if os.getenv("PF_NO_SANDBOX") != "1":
             options["chromium_sandbox"] = True
-        # Пусто — не передаём: Chromium возьмёт пояс из ОС (как система и IP).
-        if self.settings.timezone:
-            options["timezone_id"] = self.settings.timezone
+        # Таймзона: явная настройка важнее, иначе берём город прокси
+        # (Казань → Europe/Moscow), и только потом системную.
+        tz = self.settings.timezone or timezone
+        if tz:
+            options["timezone_id"] = tz
         if proxy is not None:
             options["proxy"] = proxy.playwright()
 
@@ -247,16 +266,48 @@ class VanillaProvider:
             await context.add_init_script(STEALTH_INIT)
         except Exception:  # noqa: BLE001 — патч не должен мешать запуску
             pass
+
+        page = context.pages[0] if context.pages else await context.new_page()
+
+        # Отпечаток внедряем через init script контекста: patchright принимает
+        # Page.addScriptToEvaluateOnNewDocument, но в main world его не отдаёт
+        # (проверено на Chrome 158: маркер не появляется вовсе), а
+        # add_init_script работает и переживает навигации.
+        script = device.init_script()
         hardware_spoofed = False
-        # Patchright намеренно не выполняет init-скрипты (проверено): подмена
-        # hardwareConcurrency/deviceMemory работала бы только в plain Playwright.
-        if spoof_hardware_enabled() and engine_name() == "playwright":
+        if spoof_hardware_enabled():
             try:
-                await context.add_init_script(device.init_script())
+                await context.add_init_script(script)
+                # Текущий документ (about:blank) патчим отдельно: init script
+                # применяется только к следующей навигации.
+                try:
+                    await page.add_script_tag(content=script)
+                except Exception:  # noqa: BLE001 — chrome:// и служебные страницы
+                    pass
                 hardware_spoofed = True
             except Exception:  # noqa: BLE001
+                hardware_spoofed = False
+            # CDP-эмуляция ядер/памяти — второй слой, если init script не
+            # сработал. Команды есть не во всех сборках, ошибки не критичны.
+            try:
+                cdp = await context.new_cdp_session(page)
+                for method, params in (
+                    (
+                        "Emulation.setHardwareConcurrencyOverride",
+                        {"hardwareConcurrency": device.hardware},
+                    ),
+                    (
+                        "Emulation.setDeviceMemoryOverride",
+                        {"deviceMemory": device.memory},
+                    ),
+                ):
+                    try:
+                        await cdp.send(method, params)
+                    except Exception:  # noqa: BLE001
+                        pass
+            except Exception:  # noqa: BLE001
                 pass
-        page = context.pages[0] if context.pages else await context.new_page()
+
         session = BrowserSession(
             kind=self.kind,
             context=context,
@@ -313,13 +364,22 @@ class CdpProvider:
     def __init__(self, settings: BrowserSettings) -> None:
         self.settings = settings
 
-    async def open(self, profile: Profile, proxy: Proxy | None) -> BrowserSession:
+    async def open(
+        self,
+        profile: Profile,
+        proxy: Proxy | None,
+        timezone: str | None = None,
+    ) -> BrowserSession:
         pw = await get_playwright()
         try:
             browser = await pw.chromium.connect_over_cdp(self.settings.cdp_endpoint)
         except Exception as exc:  # noqa: BLE001
             raise ProviderError(
-                f"Нет CDP-подключения к {self.settings.cdp_endpoint}: {str(exc).splitlines()[0][:200]}"
+                f"Нет CDP-подключения к {self.settings.cdp_endpoint}: "
+                f"{str(exc).splitlines()[0][:200]}. Запустите антидетект-браузер "
+                "(Dolphin{anty}/AdsPower/GoLogin/Octo) и укажите его CDP-адрес "
+                "или переключите провайдер на «Playwright Chromium (отладка)»: "
+                "подмена отпечатка работает в нём, CDP нужен только для внешнего движка"
             ) from exc
 
         context = browser.contexts[0] if browser.contexts else await browser.new_context()
@@ -332,6 +392,7 @@ class CdpProvider:
             proxy=proxy,
             external=True,
             visible=True,
+            cdp_endpoint=self.settings.cdp_endpoint,
         )
 
     async def close(self, session: BrowserSession) -> None:
@@ -342,23 +403,283 @@ class CdpProvider:
             pass
 
 
+class AdsPowerProvider:
+    """Каждый профиль приложения = отдельный профиль AdsPower (Local API)."""
+
+    kind = "adspower"
+
+    def __init__(self, settings: BrowserSettings) -> None:
+        self.settings = settings
+
+    async def open(
+        self,
+        profile: Profile,
+        proxy: Proxy | None,
+        timezone: str | None = None,
+    ) -> BrowserSession:
+        from . import adspower
+
+        pw = await get_playwright()
+        try:
+            user_id = await asyncio.to_thread(
+                adspower.ensure_profile, self.settings, profile, proxy
+            )
+            endpoint = await asyncio.to_thread(
+                adspower.start_browser, self.settings, user_id, self.settings.headless
+            )
+        except adspower.AdsPowerError as exc:
+            raise ProviderError(str(exc)) from exc
+
+        try:
+            browser = await pw.chromium.connect_over_cdp(endpoint)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                await asyncio.to_thread(adspower.stop_browser, self.settings, user_id)
+            except Exception:  # noqa: BLE001
+                pass
+            raise ProviderError(
+                f"AdsPower запустил профиль {profile.label}, но CDP недоступен: "
+                f"{str(exc).splitlines()[0][:200]}"
+            ) from exc
+
+        context = browser.contexts[0] if browser.contexts else await browser.new_context()
+        page = context.pages[0] if context.pages else await context.new_page()
+        return BrowserSession(
+            kind=self.kind,
+            context=context,
+            page=page,
+            profile=profile,
+            proxy=proxy,
+            external=True,
+            visible=True,
+            fingerprint="AdsPower (движок антидетекта)",
+            external_id=user_id,
+            cdp_endpoint=endpoint,
+        )
+
+    async def close(self, session: BrowserSession) -> None:
+        from . import adspower
+
+        user_id = session.external_id
+        if user_id:
+            try:
+                await asyncio.to_thread(
+                    adspower.stop_browser, self.settings, user_id
+                )
+            except Exception:  # noqa: BLE001 — браузер мог закрыться сам
+                pass
+        try:
+            browser = session.context.browser
+            if browser is not None:
+                await asyncio.wait_for(browser.close(), timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class ShardXProvider:
+    """Каждый профиль приложения = сохранённый профиль ShardBrowser (SDK).
+
+    В отличие от AdsPower здесь нет Local API, ключей и лимита профилей:
+    SDK запускает локальный патченный Chromium и отдаёт CDP-эндпоинт.
+    """
+
+    kind = "shardx"
+
+    def __init__(self, settings: BrowserSettings) -> None:
+        self.settings = settings
+
+    async def open(
+        self,
+        profile: Profile,
+        proxy: Proxy | None,
+        timezone: str | None = None,
+    ) -> BrowserSession:
+        from . import shardbrowser
+
+        pw = await get_playwright()
+        try:
+            saved_id, endpoint = await asyncio.to_thread(
+                shardbrowser.launch_profile,
+                self.settings,
+                profile,
+                proxy,
+                self.settings.headless,
+            )
+        except shardbrowser.ShardXError as exc:
+            raise ProviderError(str(exc)) from exc
+
+        try:
+            browser = await pw.chromium.connect_over_cdp(endpoint)
+        except Exception as exc:  # noqa: BLE001
+            await asyncio.to_thread(shardbrowser.stop_profile, saved_id)
+            raise ProviderError(
+                f"ShardBrowser запустил профиль {profile.label}, но CDP недоступен: "
+                f"{str(exc).splitlines()[0][:200]}"
+            ) from exc
+
+        context = browser.contexts[0] if browser.contexts else await browser.new_context()
+        page = context.pages[0] if context.pages else await context.new_page()
+        return BrowserSession(
+            kind=self.kind,
+            context=context,
+            page=page,
+            profile=profile,
+            proxy=proxy,
+            external=True,
+            visible=True,
+            fingerprint="ShardBrowser (движок антидетекта)",
+            external_id=saved_id,
+            cdp_endpoint=endpoint,
+        )
+
+    async def close(self, session: BrowserSession) -> None:
+        from . import shardbrowser
+
+        try:
+            browser = session.context.browser
+            if browser is not None:
+                await asyncio.wait_for(browser.close(), timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+        if session.external_id:
+            await asyncio.to_thread(shardbrowser.stop_profile, session.external_id)
+
+
 class CamoufoxProvider:
+    """Camoufox: патченный Firefox с подменой отпечатка в C++.
+
+    Профиль — папка приложения: в ней лежат Firefox user-data-dir и
+    замороженный fingerprint.json. Отпечаток генерируется один раз, чтобы
+    visitorId не менялся между запусками.
+    """
+
     kind = "camoufox"
 
     def __init__(self, settings: BrowserSettings) -> None:
         self.settings = settings
 
-    async def open(self, profile: Profile, proxy: Proxy | None) -> BrowserSession:
-        raise ProviderError(
-            "Провайдер camoufox ещё не подключён. Установите camoufox и включите его в M3, "
-            "либо используйте vanilla/cdp."
+    @staticmethod
+    def _proxy_dict(proxy: Proxy | None) -> dict[str, str] | None:
+        if proxy is None:
+            return None
+        data = {"server": proxy.server}
+        if proxy.username:
+            data["username"] = proxy.username
+        if proxy.password:
+            data["password"] = proxy.password
+        return data
+
+    @staticmethod
+    def _fingerprint(user_dir: Path) -> dict[str, Any]:
+        path = user_dir / "fingerprint.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data:
+                return data
+        except Exception:  # noqa: BLE001 — битый/старый файл перегенерируем
+            pass
+        from camoufox.fingerprints import generate_fingerprint
+
+        data = generate_fingerprint(os="windows")
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        return data
+
+    async def open(
+        self,
+        profile: Profile,
+        proxy: Proxy | None,
+        timezone: str | None = None,
+    ) -> BrowserSession:
+        try:
+            from camoufox.async_api import AsyncCamoufox
+        except ImportError:
+            raise ProviderError(
+                'Camoufox не установлен: pip install "camoufox[geoip]" и '
+                "python -m camoufox fetch"
+            ) from None
+
+        user_dir = profile.folder / "camoufox"
+        user_dir.mkdir(parents=True, exist_ok=True)
+        fingerprint = await asyncio.to_thread(self._fingerprint, user_dir)
+        proxy_data = self._proxy_dict(proxy)
+
+        options: dict[str, Any] = {
+            # Camoufox ????????? ? ????? ???? ? ?????? ???? ?????: ???? ?????
+            # ??????, ?? ??? ????? ???????? ?? ????? ? ??????.
+            "headless": False,
+            "os": "windows",
+            "humanize": True,
+            "persistent_context": True,
+            "user_data_dir": str(user_dir),
+            "fingerprint": fingerprint,
+            "proxy": proxy_data,
+            "geoip": bool(proxy_data),
+        }
+        if self.settings.locale:
+            options["locale"] = self.settings.locale
+        handle = AsyncCamoufox(**options)
+        try:
+            context = await handle.__aenter__()
+        except Exception as exc:  # noqa: BLE001
+            raise ProviderError(
+                f"Camoufox не запустился для {profile.label}: "
+                f"{str(exc).splitlines()[0][:300]}"
+            ) from exc
+
+        try:
+            page = context.pages[0] if context.pages else await context.new_page()
+        except Exception as exc:  # noqa: BLE001
+            try:
+                await handle.__aexit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
+            raise ProviderError(f"Camoufox: не удалось открыть вкладку: {exc}") from exc
+
+        session = BrowserSession(
+            kind=self.kind,
+            context=context,
+            page=page,
+            profile=profile,
+            proxy=proxy,
+            visible=not self.settings.headless,
+            fingerprint="Camoufox (движок антидетекта)",
         )
+        session._camoufox = handle  # type: ignore[attr-defined]
+        # Camoufox ?? ?????? PID/CDP: ???? ???? Firefox ?? ????? ???????,
+        # ????? ?????? ???????? ???????? ????? ???????? ??? ?? ?????. ???? ?
+        # ?????? ???? ????? ????????? headful ? ????? ?????? ????.
+        for _ in range(25):
+            if session.refresh_window():
+                break
+            await asyncio.sleep(0.2)
+        if self.settings.headless:
+            if session.hwnd:
+                win_window.set_visible(session.hwnd, False)
+            session.visible = False
+        else:
+            session.visible = win_window.is_visible(session.hwnd)
+        return session
 
     async def close(self, session: BrowserSession) -> None:
-        return None
+        session.closing = True
+        handle = getattr(session, "_camoufox", None)
+        if handle is not None:
+            try:
+                await handle.__aexit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        try:
+            await session.context.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def build_provider(settings: BrowserSettings) -> BrowserProvider:
+    if settings.provider == "adspower":
+        return AdsPowerProvider(settings)
+    if settings.provider == "shardx":
+        return ShardXProvider(settings)
     if settings.provider == "cdp":
         return CdpProvider(settings)
     if settings.provider == "camoufox":

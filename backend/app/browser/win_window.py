@@ -10,7 +10,14 @@ import sys
 
 IS_WINDOWS = sys.platform == "win32"
 
-CHROME_CLASSES = {"Chrome_WidgetWin_0", "Chrome_WidgetWin_1"}
+BROWSER_CLASSES = {
+    "Chrome_WidgetWin_0",
+    "Chrome_WidgetWin_1",
+    "SunBrowser",
+    "SunBrowser_WidgetWin_1",
+    # Camoufox — патченный Firefox, его главное окно рисует этот класс.
+    "MozillaWindowClass",
+}
 
 if IS_WINDOWS:
     import win32con
@@ -35,13 +42,110 @@ def _enum_windows() -> list[tuple[int, int, str]]:
     return found
 
 
+def find_pids_by_debug_port(port: int) -> list[int]:
+    """Процессы, слушающие отладочный порт браузера.
+
+    Нужно для CDP-провайдеров (AdsPower/ShardBrowser): окно принадлежит
+    внешнему процессу, а не нашему backend, поэтому PID иначе не найти.
+    """
+    if not IS_WINDOWS or not port:
+        return []
+    try:
+        import psutil
+    except ImportError:
+        return []
+    pids: set[int] = set()
+    try:
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.status != psutil.CONN_LISTEN or not conn.pid:
+                continue
+            if conn.laddr and conn.laddr.port == port:
+                pids.add(int(conn.pid))
+    except (psutil.Error, OSError):
+        pass
+    if not pids:
+        # Fallback: у некоторых сборок порт в net_connections недоступен без
+        # прав, зато он виден в командной строке процесса.
+        marker = f"--remote-debugging-port={port}"
+        try:
+            for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+                try:
+                    name = (proc.info.get("name") or "").lower()
+                    if "chrom" not in name and "sunbrowser" not in name:
+                        continue
+                    cmdline = " ".join(proc.info.get("cmdline") or [])
+                    if marker in cmdline:
+                        pids.add(int(proc.info["pid"]))
+                except (psutil.Error, OSError, TypeError, ValueError):
+                    continue
+        except psutil.Error:
+            pass
+    # Окно может принадлежать не процессу с отладочным портом, а его
+    # родителю/дочернему процессу (обёртка антидетекта). Добавляем родню,
+    # но фильтр по классу окна ниже оставит только браузерные окна.
+    family = set(pids)
+    for pid in list(pids):
+        try:
+            proc = psutil.Process(pid)
+            family.add(proc.ppid())
+            family.update(child.pid for child in proc.children(recursive=True))
+        except (psutil.Error, OSError):
+            continue
+    family.discard(0)
+    family.discard(None)
+    return sorted(int(pid) for pid in family)
+
+
+def find_pids_by_marker(marker: str) -> list[int]:
+    """Процессы браузера, в командной строке которых есть путь профиля.
+
+    Нужно для Camoufox: у него нет CDP-эндпоинта, но Firefox запускается
+    с `-profile <папка>`, по этому пути и находим его окно.
+    """
+    if not IS_WINDOWS or not marker:
+        return []
+    try:
+        import psutil
+    except ImportError:
+        return []
+    needle = marker.replace("\\", "/").lower()
+    pids: set[int] = set()
+    try:
+        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+            try:
+                name = (proc.info.get("name") or "").lower()
+                if not any(
+                    token in name
+                    for token in ("firefox", "camoufox", "chrom", "sunbrowser", "msedge")
+                ):
+                    continue
+                cmdline = " ".join(proc.info.get("cmdline") or [])
+                if needle in cmdline.replace("\\", "/").lower():
+                    pids.add(int(proc.info["pid"]))
+            except (psutil.Error, OSError, TypeError, ValueError):
+                continue
+    except psutil.Error:
+        pass
+    family = set(pids)
+    for pid in list(pids):
+        try:
+            proc = psutil.Process(pid)
+            family.add(proc.ppid())
+            family.update(child.pid for child in proc.children(recursive=True))
+        except (psutil.Error, OSError):
+            continue
+    family.discard(0)
+    family.discard(None)
+    return sorted(int(pid) for pid in family)
+
+
 def find_browser_hwnd(pid: int) -> int | None:
-    """Самое крупное окно Chrome указанного процесса (и скрытые тоже видны энумератору)."""
+    """Самое крупное окно браузера указанного процесса (скрытые тоже видны энумератору)."""
     if not IS_WINDOWS:
         return None
     best: tuple[int, int, int] | None = None  # (visible, area, hwnd)
     for hwnd, win_pid, cls in _enum_windows():
-        if win_pid != pid or cls not in CHROME_CLASSES:
+        if win_pid != pid or cls not in BROWSER_CLASSES:
             continue
         try:
             left, top, right, bottom = win32gui.GetWindowRect(hwnd)
@@ -81,7 +185,9 @@ def set_visible(hwnd: int | None, visible: bool) -> bool:
     if not IS_WINDOWS or not hwnd:
         return False
     try:
-        win32gui.ShowWindow(hwnd, win32con.SW_SHOW if visible else win32con.SW_HIDE)
+        win32gui.ShowWindow(
+            hwnd, win32con.SW_RESTORE if visible else win32con.SW_HIDE
+        )
         if visible:
             try:
                 win32gui.SetForegroundWindow(hwnd)

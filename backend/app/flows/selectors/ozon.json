@@ -47,7 +47,17 @@
   ],
   "favorite_active": [
     {
+      "aria": "Убрать из избранного"
+    },
+    {
       "aria": "Удалить из избранного"
+    },
+    {
+      "aria": "В избранном"
+    },
+    {
+      "widget": "webAddToFavorite",
+      "css": "button[aria-pressed='true']"
     }
   ],
   "add_to_compare": [
@@ -128,6 +138,19 @@
     },
     {
       "text": "Хорошо"
+    }
+  ],
+  "cart_active": [
+    {
+      "widget": "webAddToCart",
+      "css": "button:has-text('В корзине')"
+    },
+    {
+      "widget": "webAddToCart",
+      "css": "button[aria-label*='Удалить из корзины']"
+    },
+    {
+      "css": "button:has-text('В корзине')"
     }
   ]
 }
