@@ -104,3 +104,78 @@ def test_open_persists_fingerprint(tmp_path: Path, monkeypatch) -> None:
     assert FakeHandle.last.options["geoip"] is False
     assert FakeHandle.last.options["proxy"] is None
     asyncio.run(provider.close(session2))
+
+
+def test_report_from_fingerprint() -> None:
+    report = CamoufoxProvider._report(
+        {
+            "navigator": {
+                "hardwareConcurrency": 12,
+                "deviceMemory": "undefined",
+                "language": "ru-RU",
+                "platform": "Win32",
+                "maxTouchPoints": 0,
+                "userAgent": "Mozilla/5.0 Firefox/140.0",
+            },
+            "screen": {
+                "width": 1920,
+                "height": 1080,
+                "availWidth": 1920,
+                "availHeight": 1040,
+                "colorDepth": 24,
+            },
+            "window": {
+                "innerWidth": 1912,
+                "innerHeight": 975,
+                "devicePixelRatio": 1,
+            },
+            "intl": {"timeZone": "Europe/Moscow"},
+            "gpu": {"vendor": "Google Inc. (Intel)", "renderer": "ANGLE (Intel)"},
+        }
+    )
+    assert report["screen"] == "1920x1080"
+    assert report["avail"] == "1920x1040"
+    assert report["viewport"] == "1912x975"
+    assert report["cores"] == 12
+    assert "memory" not in report
+    assert report["timezone"] == "Europe/Moscow"
+    assert report["gpu"] == {
+        "vendor": "Google Inc. (Intel)",
+        "renderer": "ANGLE (Intel)",
+    }
+
+
+def test_custom_storage_dir(tmp_path: Path, monkeypatch) -> None:
+    _install_fake(monkeypatch)
+    settings = BrowserSettings()
+    settings.headless = False
+    settings.camoufox_dir = str(tmp_path / "camoufox-profiles")
+    provider = CamoufoxProvider(settings)
+    profile = Profile(
+        folder=tmp_path / "app-data" / "profile-07",
+        kind="active",
+        id="profile-07",
+    )
+
+    session = asyncio.run(provider.open(profile, None))
+    expected = tmp_path / "camoufox-profiles" / "profile-07"
+    assert FakeHandle.last.options["user_data_dir"] == str(expected)
+    assert (expected / "fingerprint.json").exists()
+    # Папка приложения не должна использоваться как user-data-dir.
+    assert not (profile.folder / "camoufox").exists()
+    asyncio.run(provider.close(session))
+
+
+def test_storage_dir_expands_env(tmp_path: Path, monkeypatch) -> None:
+    _install_fake(monkeypatch)
+    monkeypatch.setenv("PF_TEST_CF_DIR", str(tmp_path / "other-disk"))
+    settings = BrowserSettings()
+    settings.camoufox_dir = "%PF_TEST_CF_DIR%/cf"
+    provider = CamoufoxProvider(settings)
+    profile = Profile(folder=tmp_path / "profile-09", kind="active", id="profile-09")
+
+    session = asyncio.run(provider.open(profile, None))
+    assert FakeHandle.last.options["user_data_dir"] == str(
+        tmp_path / "other-disk" / "cf" / "profile-09"
+    )
+    asyncio.run(provider.close(session))

@@ -1620,6 +1620,17 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
               </>
             )}
             {settings.browser.provider === "camoufox" && (
+              <>
+              <Field
+                label="Папка профилей Camoufox"
+                hint="пусто — рядом с профилем приложения (<папка профиля>/camoufox); можно указать другой диск, например D:\\camoufox-profiles"
+              >
+                <input
+                  value={settings.browser.camoufox_dir}
+                  placeholder="C:\\Users\\…\\AppData\\Roaming\\pf-automation\\profiles\\…"
+                  onChange={(e) => setBrowser("camoufox_dir", e.target.value)}
+                />
+              </Field>
               <div className="hint-block">
                 Camoufox — патченный Firefox с подменой отпечатка в C++ и GeoIP под
                 прокси. Бесплатный, без ключа и лимита профилей. Первый запуск скачивает
@@ -1628,6 +1639,7 @@ export default function SettingsPage({ api, settings, onChange, onNotice }: Prop
                 между запусками. Установка: <code>pip install "camoufox[geoip]"</code>,
                 затем <code>python -m camoufox fetch</code>.
               </div>
+              </>
             )}
             <Field
               label="Движок браузера"

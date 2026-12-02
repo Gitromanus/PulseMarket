@@ -163,6 +163,11 @@ class BrowserSettings(BaseModel):
     shardx_platform: str = "Windows"
     # Пусто — кэш движка в %LOCALAPPDATA%\shardx-sdk (по умолчанию SDK).
     shardx_cache_dir: str = ""
+    # Куда писать профили Camoufox (Firefox user-data-dir + fingerprint.json).
+    # Пусто — рядом с профилем приложения (<папка профиля>/camoufox). Если задан,
+    # каждый профиль получает подпапку с именем папки профиля, например
+    # D:\camoufox-profiles\profile-01.
+    camoufox_dir: str = ""
     channel: Literal["auto", "chrome", "edge", "chromium"] = "auto"
     headless: bool = False
     # Показывать окно браузера сразу после запуска. По умолчанию скрыто:

@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..browser.fp_report import log_fingerprint
 from ..browser.profiles import Profile, ProfileStore
 from ..browser.providers import BrowserProvider, build_provider
 from ..browser.proxies import Proxy, ProxyAssignments, ProxyPool, parse_proxy
@@ -121,6 +122,7 @@ class ManualManager:
             None,
             f"Ручной режим: профиль {profile.label}, прокси {proxy.masked() if proxy else 'direct'}",
         )
+        await log_fingerprint(self.bus, session)
         return {"ok": True, "item": self._info(item)}
 
     def _get(self, sid: str) -> ManualSession | None:

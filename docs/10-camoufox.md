@@ -39,6 +39,7 @@ cmd /c mklink /J "%LOCALAPPDATA%\camoufox" "D:\pf-camoufox"
 `backend/app/browser/providers.py` → `CamoufoxProvider`:
 
 - профиль приложения = `user_data_dir` `<папка профиля>/camoufox`;
+  путь можно изменить настройкой `browser.camoufox_dir` (см. ниже);
 - отпечаток генерируется один раз (`generate_fingerprint(os="windows")`) и
   лежит в `<папка профиля>/camoufox/fingerprint.json`; повторные запуски
   берут его же, поэтому visitorId не дрейфует;
@@ -62,6 +63,28 @@ cmd /c mklink /J "%LOCALAPPDATA%\camoufox" "D:\pf-camoufox"
 | `browser.locale` | `ru-RU` |
 | `browser.headless` | `false` для капчи |
 | `general.proxies_file` | пул прокси (LTESpace и т. п.) |
+
+### Куда писать профили (другой диск)
+
+Профили Camoufox — это Firefox `user-data-dir` вместе с `fingerprint.json`,
+и они быстро занимают место. Поле `browser.camoufox_dir` («Папка профилей
+Camoufox» в настройках) задаёт базовый каталог:
+
+- пусто (по умолчанию) — `<папка профиля>/camoufox`, рядом с профилем приложения;
+- задано (`D:\camoufox-profiles`) — каждый профиль получает подпапку со своим
+  именем: `D:\camoufox-profiles\profile-01`;
+- поддерживаются `%LOCALAPPDATA%`, `$HOME` и `~` в пути.
+
+Путь применяется при следующем открытии профиля. Уже созданные профили
+останутся в старом месте — перенесите их папки вручную, чтобы не потерять
+куки. Старый и новый путь можно связать junction'ом:
+
+```powershell
+cmd /c mklink /J "%APPDATA%\pf-automation\profiles\noauth\auto-0001\camoufox" "D:\camoufox-profiles\auto-0001"
+```
+
+Не путайте это с кэшем движка `%LOCALAPPDATA%\camoufox` (~1.3 ГБ, см.
+раздел «Установка»): `camoufox_dir` отвечает только за данные профилей.
 
 Прокси закрепляется за профилем в `profile_proxies.json`; при блокировке
 прогрев сам берёт следующий адрес из пула (см. `docs/09-shardbrowser.md`,

@@ -70,6 +70,20 @@ class Device:
         parts.append(self.preset)
         return " · ".join(parts)
 
+    def report(self, hardware_spoofed: bool = False) -> dict[str, Any]:
+        """Поля отпечатка для сводки в логе (совпадают с именами JS-пробы)."""
+        data: dict[str, Any] = {
+            "screen": f"{self.screen_w}x{self.screen_h}",
+            "viewport": f"{self.viewport_w}x{self.viewport_h}",
+            "dpr": self.dpr,
+            "colorDepth": self.color_depth,
+            "gpu": {"vendor": self.gpu_vendor, "renderer": self.gpu_renderer},
+        }
+        if hardware_spoofed:
+            data["cores"] = self.hardware
+            data["memory"] = self.memory
+        return data
+
     def init_script(self) -> str:
         """Детерминированный шум отпечатка (canvas/audio/WebGL/шрифты)."""
         return f"""

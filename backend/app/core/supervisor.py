@@ -19,6 +19,7 @@ from .license import require_license
 from . import sku_usage
 from ..browser import win_window
 from ..browser.profiles import ProfileStore
+from ..browser.fp_report import log_fingerprint
 from ..browser.providers import BrowserProvider, ProviderError, build_provider
 from ..browser.fingerprints import audit_store
 from ..browser.proxies import ProxyAssignments, ProxyPool
@@ -1189,6 +1190,7 @@ class Supervisor:
                 session.visible = show and win_window.is_visible(session.hwnd)
                 state["browser_visible"] = session.visible
             await self._publish_thread(thread_id)
+            await log_fingerprint(self.bus, session, thread_id)
 
             exit_ip = await _proxy_exit_ip(session) if proxy is not None else None
             if proxy is not None and not exit_ip:
@@ -1212,8 +1214,6 @@ class Supervisor:
             )
             if session.hwnd and not settings.browser.headless and not session.visible:
                 await self.bus.log(thread_id, "Окно скрыто: смотрите превью, откроется по клику")
-            if session.fingerprint:
-                await self.bus.log(thread_id, f"Отпечаток: {session.fingerprint}")
 
             if str(task.get("marketplace") or "").lower() == "ozon" and task.get("query"):
                 try:

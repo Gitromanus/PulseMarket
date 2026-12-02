@@ -23,6 +23,9 @@ class BrowserSession:
     visible: bool = True
     closing: bool = False
     fingerprint: str = ""
+    # Структурированные поля отпечатка от провайдера (экран/ядра/GPU): для
+    # vanilla и Camoufox известны из настроек, для внешних движков — из пробы.
+    fingerprint_data: dict[str, Any] = field(default_factory=dict)
     # id профиля во внешнем движке (AdsPower user_id) — нужен для остановки.
     external_id: str = ""
     # CDP-адрес внешнего браузера: по порту находим его процесс и окно.

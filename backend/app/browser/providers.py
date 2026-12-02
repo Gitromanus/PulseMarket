@@ -315,6 +315,7 @@ class VanillaProvider:
             profile=profile,
             proxy=proxy,
             fingerprint=device.describe(hardware_spoofed),
+            fingerprint_data=device.report(hardware_spoofed),
         )
 
         if not self.settings.headless:
@@ -569,6 +570,19 @@ class CamoufoxProvider:
             data["password"] = proxy.password
         return data
 
+    def _user_dir(self, profile: Profile) -> Path:
+        """Папка user-data-dir профиля.
+
+        По умолчанию лежит рядом с профилем приложения. Если в настройках задан
+        `browser.camoufox_dir`, профили уводятся на этот диск/каталог: на каждый
+        профиль создаётся подпапка с его именем. Переменные окружения
+        (`%LOCALAPPDATA%`, `$HOME`) раскрываются, `~` тоже.
+        """
+        raw = os.path.expandvars(self.settings.camoufox_dir.strip())
+        if not raw:
+            return profile.folder / "camoufox"
+        return Path(raw).expanduser() / profile.folder.name
+
     @staticmethod
     def _fingerprint(user_dir: Path) -> dict[str, Any]:
         path = user_dir / "fingerprint.json"
@@ -582,6 +596,44 @@ class CamoufoxProvider:
 
         data = generate_fingerprint(os="windows")
         path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        return data
+
+    @staticmethod
+    def _report(fingerprint: dict[str, Any]) -> dict[str, Any]:
+        """Поля из fingerprint.json для лога «Важные»."""
+        nav = fingerprint.get("navigator") or {}
+        screen = fingerprint.get("screen") or {}
+        window = fingerprint.get("window") or {}
+        intl = fingerprint.get("intl") or {}
+        gpu = fingerprint.get("gpu") or {}
+        data: dict[str, Any] = {}
+        if screen.get("width") and screen.get("height"):
+            data["screen"] = f"{screen['width']}x{screen['height']}"
+        if screen.get("availWidth") and screen.get("availHeight"):
+            data["avail"] = f"{screen['availWidth']}x{screen['availHeight']}"
+        if window.get("innerWidth") and window.get("innerHeight"):
+            data["viewport"] = f"{window['innerWidth']}x{window['innerHeight']}"
+        if window.get("devicePixelRatio") is not None:
+            data["dpr"] = window["devicePixelRatio"]
+        if screen.get("colorDepth") is not None:
+            data["colorDepth"] = screen["colorDepth"]
+        if nav.get("hardwareConcurrency") is not None:
+            data["cores"] = nav["hardwareConcurrency"]
+        memory = nav.get("deviceMemory")
+        if memory not in (None, "undefined"):
+            data["memory"] = memory
+        if gpu:
+            data["gpu"] = gpu
+        if nav.get("language"):
+            data["language"] = nav["language"]
+        if intl.get("timeZone"):
+            data["timezone"] = intl["timeZone"]
+        if nav.get("platform"):
+            data["platform"] = nav["platform"]
+        if nav.get("maxTouchPoints") is not None:
+            data["touch"] = nav["maxTouchPoints"]
+        if nav.get("userAgent"):
+            data["ua"] = nav["userAgent"]
         return data
 
     async def open(
@@ -598,7 +650,7 @@ class CamoufoxProvider:
                 "python -m camoufox fetch"
             ) from None
 
-        user_dir = profile.folder / "camoufox"
+        user_dir = self._user_dir(profile)
         user_dir.mkdir(parents=True, exist_ok=True)
         fingerprint = await asyncio.to_thread(self._fingerprint, user_dir)
         proxy_data = self._proxy_dict(proxy)
@@ -643,6 +695,7 @@ class CamoufoxProvider:
             proxy=proxy,
             visible=not self.settings.headless,
             fingerprint="Camoufox (движок антидетекта)",
+            fingerprint_data=self._report(fingerprint),
         )
         session._camoufox = handle  # type: ignore[attr-defined]
         # Camoufox ?? ?????? PID/CDP: ???? ???? Firefox ?? ????? ???????,

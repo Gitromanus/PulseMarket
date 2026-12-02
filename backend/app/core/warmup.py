@@ -25,6 +25,7 @@ from typing import Any
 from urllib.parse import quote
 
 from ..browser import win_window
+from ..browser.fp_report import log_fingerprint
 from ..browser.profiles import Profile, ProfileStore
 from ..browser.providers import BrowserProvider, build_provider
 from ..browser.proxies import Proxy, ProxyAssignments, ProxyPool
@@ -386,6 +387,7 @@ class WarmupManager:
                 session = await provider.open(
                     profile, proxy, timezone=timezone_for_proxy(proxy)
                 )
+                await log_fingerprint(self.bus, session)
                 if session.external_id:
                     engine = _engine_label(session)
                     await self.bus.log(

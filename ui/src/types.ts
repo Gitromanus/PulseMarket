@@ -103,6 +103,7 @@ export type Settings = {
     adspower_prefix: string;
     shardx_platform: string;
     shardx_cache_dir: string;
+    camoufox_dir: string;
     channel: "auto" | "chrome" | "edge" | "chromium";
     headless: boolean;
     locale: string;
