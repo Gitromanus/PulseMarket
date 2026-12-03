@@ -133,6 +133,11 @@ export default function WorkerPage(props: Props) {
               <div className="thread-card" key={thread.id}>
                 <div className="thread-head">
                   <span className="thread-title">Поток №{thread.id}</span>
+                  {thread.profile && (
+                    <span className="thread-profile" title={thread.profile}>
+                      {thread.profile}
+                    </span>
+                  )}
                   <span className={`dot dot-${thread.status}`} />
                 </div>
                 <div className="thread-main">
@@ -151,12 +156,6 @@ export default function WorkerPage(props: Props) {
                         {thread.query || thread.sku || "—"}
                       </b>
                     </div>
-                    {thread.profile && (
-                      <div className="thread-row">
-                        <span>Профиль</span>
-                        <b title={thread.profile}>{thread.profile}</b>
-                      </div>
-                    )}
                     {thread.proxy_ip && (
                       <div className="thread-row">
                         <span>Внешний IP</span>

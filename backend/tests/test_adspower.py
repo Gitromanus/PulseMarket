@@ -219,43 +219,6 @@ def test_discover_open_reads_devtools_port(tmp_path: Path) -> None:
         server.shutdown()
 
 
-def test_proxy_plan_for_manual_paste(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("PF_APP_DATA", str(tmp_path))
-    from app.core.config import AppSettings, app_data_dir, save_settings
-
-    active = tmp_path / "profiles" / "active"
-    (active / "profile-01").mkdir(parents=True)
-    (active / "profile-02").mkdir()
-    proxies = tmp_path / "proxies.txt"
-    proxies.write_text("http://user:pass@1.2.3.4:8080\n", encoding="utf-8")
-
-    settings = AppSettings()
-    settings.general.dir_active = str(active)
-    settings.general.proxies_file = str(proxies)
-    save_settings(settings)
-    (app_data_dir() / "profile_proxies.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "profiles": {"profile-01": "http://user:pass@1.2.3.4:8080"},
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    from app.api import browser as browser_api
-
-    result = asyncio.run(browser_api.proxy_plan())
-    items = {item["name"]: item for item in result["items"]}
-    first = items["profile-01"]
-    assert first["assigned"] is True
-    assert first["type"] == "http"
-    assert first["host"] == "1.2.3.4"
-    assert first["port"] == 8080
-    assert first["line"] == "1.2.3.4:8080:user:pass"
-    assert items["profile-02"]["assigned"] is False
-
-
 def main() -> None:
     import tempfile
 

@@ -114,3 +114,15 @@ def summary() -> dict[str, list[str]]:
         for sku, profiles in data.get("skus", {}).items()
         if isinstance(profiles, dict) and profiles
     }
+
+
+def profile_history(profile_id: str) -> list[dict[str, Any]]:
+    """История профиля по старым отметкам SKU (до появления runs.profile_name)."""
+    data = _load()
+    result: list[dict[str, Any]] = []
+    for sku, profiles in (data.get("skus") or {}).items():
+        entry = profiles.get(profile_id) if isinstance(profiles, dict) else None
+        if not isinstance(entry, dict):
+            continue
+        result.append({"sku": sku, "at": entry.get("at")})
+    return sorted(result, key=lambda item: str(item.get("at") or ""), reverse=True)

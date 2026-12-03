@@ -86,30 +86,42 @@ class QuickActions(BaseModel):
 
 
 class GeneralSettings(BaseModel):
-    proxies_file: str = ""
-    dir_active: str = ""
+    proxies_file: str = Field(
+        default_factory=lambda: str(app_data_dir() / "proxies_ltespace.txt")
+    )
+    dir_active: str = Field(
+        default_factory=lambda: str(app_data_dir() / "profiles" / "active")
+    )
+    # Оставлены для совместимости со старыми settings.json. В интерфейсе этих
+    # параметров нет: режимы «отработано» и «безакк» больше не используются.
     dir_done: str = ""
     dir_noauth: str = ""
-    threads: int = Field(default=4, ge=1, le=64)
+    threads: int = Field(default=3, ge=1, le=64)
     # Сколько потоков одновременно может работать через один прокси.
     proxy_max_threads: int = Field(default=1, ge=1, le=64)
-    # Задержка между запуском потоков: снижает одновременный залп браузеров.
+    # Оставлены для совместимости со старыми settings.json. В интерфейсе
+    # интервала старта потоков и паузы между карточками больше нет.
     thread_start_interval_sec: int = Field(default=0, ge=0, le=600)
-    # Пауза между карточками внутри потока (случайная в этих границах).
-    task_gap_min_sec: int = Field(default=20, ge=0, le=3600)
-    task_gap_max_sec: int = Field(default=70, ge=0, le=3600)
-    repeat_limit: int = Field(default=0, ge=0)
-    # Пауза перед повторным заходом в ту же строку. По умолчанию выключена:
-    # каждый прогон идёт с нового профиля и прокси, поэтому смысла ждать нет.
+    task_gap_min_sec: int = Field(default=0, ge=0, le=3600)
+    task_gap_max_sec: int = Field(default=0, ge=0, le=3600)
+    repeat_limit: int = Field(default=2, ge=0)
+    # Пауза перед повторным заходом в ту же строку.
     repeat_cooldown_min: int = Field(default=0, ge=0, le=1440)
-    # Сколько дней не прогревать профиль повторно (0 — греть каждый раз).
+    # Оставлено для совместимости со старыми settings.json. Прогрев удалён.
     warmup_repeat_days: int = Field(default=7, ge=0, le=365)
     error_limit: int = Field(default=10, ge=0)
     sync_enabled: bool = True
     sync_interval_sec: int = Field(default=30, ge=10, le=600)
     schedule_enabled: bool = False
-    schedule_interval_min: int = Field(default=60, ge=5, le=1440)
-    quick_actions: QuickActions = Field(default_factory=QuickActions)
+    schedule_interval_min: int = Field(default=61, ge=5, le=1440)
+    quick_actions: QuickActions = Field(
+        default_factory=lambda: QuickActions(
+            cart_from_search=True,
+            goto_cart=True,
+            view_photos=True,
+            favorite=True,
+        )
+    )
 
     @model_validator(mode="after")
     def _check_gap(self) -> "GeneralSettings":
@@ -119,18 +131,18 @@ class GeneralSettings(BaseModel):
 
 
 class ViewSettings(BaseModel):
-    profile_use_pct: int = Field(default=60, ge=0, le=100)
-    like_pct: int = Field(default=30, ge=0, le=100)
-    cart_pct: int = Field(default=15, ge=0, le=100)
-    other_sellers_pct: int = Field(default=10, ge=0, le=100)
-    see_also_pct: int = Field(default=10, ge=0, le=100)
+    profile_use_pct: int = Field(default=100, ge=0, le=100)
+    like_pct: int = Field(default=50, ge=0, le=100)
+    cart_pct: int = Field(default=50, ge=0, le=100)
+    other_sellers_pct: int = Field(default=20, ge=0, le=100)
+    see_also_pct: int = Field(default=15, ge=0, le=100)
     compare_pct: int = Field(default=5, ge=0, le=100)
     # Оставлено для совместимости со старыми settings.json. Оценки полезности
     # отзывов не ставим: в анонимном профиле кнопки «Да/Нет» не работают.
     review_like_pct: int = Field(default=0, ge=0, le=100)
     # Ozon отдаёт ~36–40 карточек на страницу выдачи: для позиции 500+
     # нужно 13–15 страниц. Страницы листаются по nextPage пагинатора.
-    max_search_pages: int = Field(default=20, ge=1, le=50)
+    max_search_pages: int = Field(default=50, ge=1, le=50)
     # SKU не нашёлся в выдаче: открыть карточку по прямой ссылке из задания
     # и выполнить действия. Позиция в поиске останется неизвестной.
     direct_card_on_missing: bool = True
@@ -138,8 +150,8 @@ class ViewSettings(BaseModel):
     # выдачу через тот же API, что использует бесконечный скролл Ozon. Иначе
     # бот только прокручивает и пропускает позиции глубже ~150.
     deep_position_api: bool = True
-    card_time_sec: tuple[int, int] = (180, 320)
-    reviews_time_sec: tuple[int, int] = (40, 90)
+    card_time_sec: tuple[int, int] = (80, 220)
+    reviews_time_sec: tuple[int, int] = (20, 50)
 
     @model_validator(mode="after")
     def _check_ranges(self) -> "ViewSettings":
@@ -151,7 +163,7 @@ class ViewSettings(BaseModel):
 
 
 class BrowserSettings(BaseModel):
-    provider: Literal["vanilla", "camoufox", "cdp", "adspower", "shardx"] = "vanilla"
+    provider: Literal["vanilla", "camoufox", "cdp", "adspower", "shardx"] = "camoufox"
     cdp_endpoint: str = "http://127.0.0.1:3001"
     # AdsPower Local API: ключ из «Настройки → API (Local API)».
     adspower_api: str = "http://127.0.0.1:50325"
@@ -168,14 +180,14 @@ class BrowserSettings(BaseModel):
     # каждый профиль получает подпапку с именем папки профиля, например
     # D:\camoufox-profiles\profile-01.
     camoufox_dir: str = ""
-    channel: Literal["auto", "chrome", "edge", "chromium"] = "auto"
-    headless: bool = False
+    channel: Literal["auto", "chrome", "edge", "chromium"] = "chrome"
+    headless: bool = True
     # Показывать окно браузера сразу после запуска. По умолчанию скрыто:
     # оператор смотрит живое превью и открывает окно по клику.
     show_on_start: bool = False
     locale: str = "ru-RU"
     timezone: str = ""            # пусто — системный пояс (как у ОС и IP)
-    enabled: bool = False           # потоки открывают реальный браузер
+    enabled: bool = True            # потоки открывают реальный браузер
     check_url: str = "https://example.com/"
 
 
@@ -193,7 +205,8 @@ class FingerprintSettings(BaseModel):
 
 class CaptchaSettings(BaseModel):
     """2Captcha: решение пазла Ozon методом Drag & Drop (DragAndDropTask)."""
-    api_key: str = "84f786a8dbf3f9cfc1512712289ca0a8"
+    # Ключ не поставляется с программой: пользователь вводит свой.
+    api_key: str = ""
     enabled: bool = True
     solve_timeout_sec: int = Field(default=180, ge=30, le=600)
     poll_interval_sec: int = Field(default=5, ge=2, le=30)
@@ -209,17 +222,19 @@ class LtespaceSettings(BaseModel):
     """Мобильные прокси LTESpace: ключ, файл пула и смена IP при блоке."""
 
     api_key: str = ""
-    enabled: bool = False
+    enabled: bool = True
     # Отдельный файл: ручные прокси из general.proxies_file не затираются.
     proxies_file: str = ""
     sync_proxies: bool = True
     rotate_on_block: bool = True
     # Менять IP всех прокси с ручной ротацией перед каждым прогоном.
-    rotate_before_run: bool = False
-    # Капча-пазл: сразу остановить прогон, сменить IP и запустить заново.
-    restart_on_captcha: bool = True
-    captcha_restart_delay_sec: int = Field(default=20, ge=0, le=600)
-    captcha_restart_limit: int = Field(default=3, ge=0, le=20)
+    rotate_before_run: bool = True
+    # Капча-пазл: остановить прогон, сменить IP и запустить заново.
+    # Оставлено для совместимости: капчи решаются через 2Captcha, автоперезапуск
+    # по капче больше не используется.
+    restart_on_captcha: bool = False
+    captcha_restart_delay_sec: int = Field(default=5, ge=0, le=600)
+    captcha_restart_limit: int = Field(default=2, ge=0, le=20)
     protocol: Literal["http", "socks", "auto"] = "http"
 
 
@@ -233,18 +248,62 @@ class AppSettings(BaseModel):
     captcha: CaptchaSettings = Field(default_factory=CaptchaSettings)
 
 
+LEGACY_GENERAL_FIELDS = (
+    "dir_done",
+    "dir_noauth",
+    "thread_start_interval_sec",
+    "task_gap_min_sec",
+    "task_gap_max_sec",
+    "warmup_repeat_days",
+)
+LEGACY_BROWSER_FIELDS = (
+    "adspower_api",
+    "adspower_key",
+    "adspower_group",
+    "adspower_prefix",
+    "shardx_platform",
+    "shardx_cache_dir",
+    "camoufox_dir",
+    "cdp_endpoint",
+)
+LEGACY_LTESPACE_FIELDS = (
+    "restart_on_captcha",
+    "captcha_restart_delay_sec",
+    "captcha_restart_limit",
+)
+
+
+def _settings_payload(settings: AppSettings) -> dict:
+    """Чистый settings.json: без полей удалённых функций и чужих ключей."""
+    data = settings.model_dump()
+    general = data.get("general") or {}
+    for key in LEGACY_GENERAL_FIELDS:
+        general.pop(key, None)
+    browser = data.get("browser") or {}
+    for key in LEGACY_BROWSER_FIELDS:
+        browser.pop(key, None)
+    ltespace = data.get("ltespace") or {}
+    for key in LEGACY_LTESPACE_FIELDS:
+        ltespace.pop(key, None)
+    data.pop("fingerprint", None)
+    return data
+
+
 def load_settings() -> AppSettings:
     path = settings_path()
     if not path.exists():
-        data = AppSettings().model_dump()
+        data = _settings_payload(AppSettings())
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         return AppSettings()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         browser = raw.get("browser")
-        if isinstance(browser, dict) and browser.get("timezone") == "Europe/Moscow":
-            # Старое значение по умолчанию: пояс должен совпадать с системой/IP.
-            browser["timezone"] = ""
+        if isinstance(browser, dict):
+            # Остался только Camoufox: старые провайдеры переводим на него.
+            browser["provider"] = "camoufox"
+            if browser.get("timezone") == "Europe/Moscow":
+                # Старое значение по умолчанию: пояс должен совпадать с системой/IP.
+                browser["timezone"] = ""
         return AppSettings.model_validate(raw)
     except (json.JSONDecodeError, ValueError):
         # Битый файл не должен блокировать запуск: уводим в .bak и стартуем с дефолтов.
@@ -256,7 +315,8 @@ def save_settings(settings: AppSettings) -> None:
     path = settings_path()
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(
-        json.dumps(settings.model_dump(), ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(_settings_payload(settings), ensure_ascii=False, indent=2),
+        encoding="utf-8",
     )
     tmp.replace(path)
 

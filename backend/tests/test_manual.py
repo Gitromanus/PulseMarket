@@ -22,9 +22,13 @@ async def scenario() -> None:
     settings = AppSettings()
     settings.browser.headless = True
     manager = ManualManager(EventBus())
+    profile_dir = Path(tempfile.mkdtemp(prefix="pf-manual-")) / "active"
+    profile_dir.mkdir()
 
     try:
-        started = await manager.start(settings, url="about:blank")
+        started = await manager.start(
+            settings, profile_path=str(profile_dir), url="about:blank"
+        )
         assert started["ok"], started
         item = started["item"]
         assert manager.list(), "сессия не попала в список"

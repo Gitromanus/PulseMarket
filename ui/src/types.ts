@@ -66,16 +66,11 @@ export type Settings = {
   general: {
     proxies_file: string;
     dir_active: string;
-    dir_done: string;
-    dir_noauth: string;
     threads: number;
     proxy_max_threads: number;
-    thread_start_interval_sec: number;
-    task_gap_min_sec: number;
-    task_gap_max_sec: number;
     repeat_limit: number;
+    repeat_cooldown_min: number;
     error_limit: number;
-    warmup_repeat_days: number;
     sync_enabled: boolean;
     sync_interval_sec: number;
     quick_actions: QuickActions;
@@ -95,15 +90,7 @@ export type Settings = {
     reviews_time_sec: [number, number];
   };
   browser: {
-    provider: "vanilla" | "camoufox" | "cdp" | "adspower" | "shardx";
-    cdp_endpoint: string;
-    adspower_api: string;
-    adspower_key: string;
-    adspower_group: string;
-    adspower_prefix: string;
-    shardx_platform: string;
-    shardx_cache_dir: string;
-    camoufox_dir: string;
+    provider: "camoufox" | "cdp" | "vanilla" | "adspower" | "shardx";
     channel: "auto" | "chrome" | "edge" | "chromium";
     headless: boolean;
     locale: string;
@@ -119,7 +106,6 @@ export type Settings = {
     poll_interval_sec: number;
     attempts: number;
   };
-  fingerprint: { api_key: string; audit_limit: number };
   ltespace: {
     api_key: string;
     enabled: boolean;
@@ -127,9 +113,6 @@ export type Settings = {
     sync_proxies: boolean;
     rotate_on_block: boolean;
     rotate_before_run: boolean;
-    restart_on_captcha: boolean;
-    captcha_restart_delay_sec: number;
-    captcha_restart_limit: number;
     protocol: "http" | "socks" | "auto";
   };
 };
@@ -201,15 +184,30 @@ export type SchedulerState = {
 export type Report = {
   tasks: { pending: number; done: number; errors: number; paused: number; total: number };
   runs: { total: number; ok: number; errors: number; today: number };
-  profiles: { active: number; done: number; noauth: number; busy: number };
+  profiles: { active: number; busy: number };
   proxies: { total: number; busy: number; invalid: number };
-  sessions: { threads: number; manual: number };
+  sessions: { threads: number };
   processes: { chromium: number; chromium_mb: number; backend_mb: number };
   disk: { db_mb: number; artifacts_mb: number; artifacts_files: number };
   scheduler: SchedulerState;
 };
 
 export type AppInfo = { apiBase: string; token: string; wsUrl: string };
+
+
+
+export type UpdateStatus = {
+  current: string;
+  channel: string;
+  manifest_url: string;
+  latest: string | null;
+  available: boolean;
+  download_url: string | null;
+  notes: string | null;
+  published_at: string | null;
+  checked_at: string | null;
+  error: string | null;
+};
 
 export type ManualItem = {
   id: string;
@@ -225,8 +223,5 @@ export type ManualItem = {
 };
 
 export type ProfileEntry = { name: string; path: string };
-export type ProfileLists = {
-  active: ProfileEntry[];
-  done: ProfileEntry[];
-  noauth: ProfileEntry[];
-};
+
+export type ProfileLists = { active: ProfileEntry[] };

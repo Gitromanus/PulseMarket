@@ -1,18 +1,11 @@
-"""Прокси: разбор файла, выдача потоком и закрепление за профилем."""
+"""Прокси: разбор файла и выдача потоком по кругу."""
 
 from __future__ import annotations
 
-import json
 import random
-import threading
-from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
-
-from ..core.config import app_data_dir
-
-_ASSIGN_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -118,19 +111,16 @@ class ProxyPool:
                 return proxy
         return None
 
-    def acquire(self, preferred: str | None = None) -> Proxy | None:
-        # С закреплением профиля берём только его прокси; без него — круговой
-        # обход пула, чтобы подряд идущие прогоны шли с разных IP.
+    def acquire(self) -> Proxy | None:
+        """Берёт следующий свободный прокси по кругу.
+
+        Никаких закреплений за профилем нет: каждый заход получает очередной
+        адрес из пула, поэтому подряд идущие прогоны идут с разных IP.
+        """
         total = len(self.items)
         if total == 0:
             return None
         limit = max(1, self.max_per_proxy)
-        if preferred:
-            chosen = self.find(preferred)
-            if chosen is None or self._busy.get(chosen.raw, 0) >= limit:
-                return None
-            self._busy[chosen.raw] = self._busy.get(chosen.raw, 0) + 1
-            return chosen
         for step in range(total):
             index = (self._cursor + step) % total
             chosen = self.items[index]
@@ -140,12 +130,6 @@ class ProxyPool:
             self._busy[chosen.raw] = self._busy.get(chosen.raw, 0) + 1
             return chosen
         return None
-
-    def has_capacity(self, proxy: Proxy | None) -> bool:
-        """Есть ли у прокси свободный слот под ещё один поток."""
-        if proxy is None:
-            return False
-        return self._busy.get(proxy.raw, 0) < max(1, self.max_per_proxy)
 
     def busy_count(self, proxy: Proxy | None) -> int:
         if proxy is None:
@@ -173,126 +157,3 @@ class ProxyPool:
             "file": self.path or "",
             "max_per_proxy": self.max_per_proxy,
         }
-
-
-def assignments_path() -> Path:
-    return app_data_dir() / "profile_proxies.json"
-
-
-class ProxyAssignments:
-    """Постоянное закрепление прокси за профилем.
-
-    Один профиль всегда выходит с одного IP: это важнее «случайной» ротации,
-    потому что смена IP у живого профиля выглядит подозрительнее, чем разные
-    IP у разных профилей. Новые профили распределяются по пулу равномерно.
-    """
-
-    def get(self, profile_id: str) -> str | None:
-        with _ASSIGN_LOCK:
-            data = self._load()
-            value = data["profiles"].get(profile_id)
-            return value if isinstance(value, str) else None
-
-    def all(self) -> dict[str, str]:
-        """Все закрепления «профиль → прокси» (без логинов в ключах)."""
-        with _ASSIGN_LOCK:
-            data = self._load()
-            return {
-                name: raw
-                for name, raw in data["profiles"].items()
-                if isinstance(name, str) and isinstance(raw, str)
-            }
-
-    def proxy_for(self, profile_id: str, pool: ProxyPool) -> Proxy | None:
-        if pool.size == 0:
-            return None
-        with _ASSIGN_LOCK:
-            data = self._load()
-            profiles: dict[str, str] = data["profiles"]
-            assigned = pool.find(profiles.get(profile_id))
-            if assigned is not None:
-                return assigned
-            # Профиль новый или его прокси пропал из файла — выдаём наименее
-            # загруженный адрес и запоминаем навсегда.
-            pool_raws = {proxy.raw for proxy in pool.items}
-            counts = Counter(raw for raw in profiles.values() if raw in pool_raws)
-            chosen = min(pool.items, key=lambda proxy: (counts.get(proxy.raw, 0), proxy.raw))
-            profiles[profile_id] = chosen.raw
-            self._save(data)
-            return chosen
-
-    def rebalance(self, profile_ids: list[str], pool: ProxyPool) -> int:
-        """Заново раскладывает указанные профили по всему пулу поровну.
-
-        В отличие от proxy_for(), существующие закрепления этих профилей
-        сбрасываются — IP у них изменится.
-        """
-        if pool.size == 0 or not profile_ids:
-            return 0
-        with _ASSIGN_LOCK:
-            data = self._load()
-            profiles: dict[str, str] = data["profiles"]
-            for profile_id in profile_ids:
-                profiles.pop(profile_id, None)
-            pool_raws = {proxy.raw for proxy in pool.items}
-            counts = Counter(raw for raw in profiles.values() if raw in pool_raws)
-            for profile_id in profile_ids:
-                chosen = min(pool.items, key=lambda proxy: (counts.get(proxy.raw, 0), proxy.raw))
-                profiles[profile_id] = chosen.raw
-                counts[chosen.raw] += 1
-            self._save(data)
-            return len(profile_ids)
-
-    def set(self, profile_id: str, raw: str) -> None:
-        """Закрепляет за профилем конкретный прокси (например, после блокировки)."""
-        with _ASSIGN_LOCK:
-            data = self._load()
-            data["profiles"][profile_id] = raw
-            self._save(data)
-
-    def forget(self, profile_id: str) -> bool:
-        """Убирает закрепление прокси за удалённым профилем."""
-        with _ASSIGN_LOCK:
-            data = self._load()
-            profiles: dict[str, str] = data["profiles"]
-            if profile_id not in profiles:
-                return False
-            profiles.pop(profile_id, None)
-            self._save(data)
-            return True
-
-    def reassign(self, profile_id: str, pool: ProxyPool, avoid: set[str] | None = None) -> Proxy | None:
-        """Меняет прокси профиля на самый свободный, по возможности не из avoid."""
-        if pool.size == 0:
-            return None
-        avoid = avoid or set()
-        with _ASSIGN_LOCK:
-            data = self._load()
-            profiles: dict[str, str] = data["profiles"]
-            profiles.pop(profile_id, None)
-            pool_raws = {proxy.raw for proxy in pool.items}
-            counts = Counter(raw for raw in profiles.values() if raw in pool_raws)
-            candidates = [proxy for proxy in pool.items if proxy.raw not in avoid] or list(pool.items)
-            chosen = min(candidates, key=lambda proxy: (counts.get(proxy.raw, 0), proxy.raw))
-            profiles[profile_id] = chosen.raw
-            self._save(data)
-            return chosen
-
-    @staticmethod
-    def _load() -> dict:
-        path = assignments_path()
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("profiles"), dict):
-                return data
-        except Exception:  # noqa: BLE001 — битый файл пересоздаём
-            pass
-        return {"version": 1, "profiles": {}}
-
-    @staticmethod
-    def _save(data: dict) -> None:
-        path = assignments_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(path)

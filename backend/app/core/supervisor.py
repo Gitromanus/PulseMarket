@@ -22,7 +22,7 @@ from ..browser.profiles import ProfileStore
 from ..browser.fp_report import log_fingerprint
 from ..browser.providers import BrowserProvider, ProviderError, build_provider
 from ..browser.fingerprints import audit_store
-from ..browser.proxies import ProxyAssignments, ProxyPool
+from ..browser.proxies import ProxyPool
 from ..browser.session import BrowserSession
 from ..db.database import Database
 from ..flows.base import ScenarioError
@@ -125,7 +125,6 @@ class Supervisor:
         self._captcha_restarts = 0
         self._profiles: ProfileStore | None = None
         self._proxies: ProxyPool | None = None
-        self._assignments = ProxyAssignments()
         self._provider: BrowserProvider | None = None
         self.sessions: dict[int, BrowserSession] = {}
         # Последний прокси каждого потока: нужен обработчику капчи после того,
@@ -424,11 +423,7 @@ class Supervisor:
 
         self._workers = [
             asyncio.create_task(
-                self._worker(
-                    i,
-                    settings,
-                    start_delay=(i - 1) * settings.general.thread_start_interval_sec,
-                ),
+                self._worker(i, settings),
                 name=f"worker-{i}",
             )
             for i in range(1, threads + 1)
@@ -702,6 +697,7 @@ class Supervisor:
                     "run_no": int(task.get("run_no") or 1),
                     "run_target": int(task.get("target_runs") or 1),
                     "profile": None,
+                    "last_profile": None,
                     "proxy": None,
                     "proxy_ip": None,
                     "hwnd": None,
@@ -736,6 +732,7 @@ class Supervisor:
                     task_id=task["id"],
                     thread_id=thread_id,
                     result="ok",
+                    profile_name=state.get("last_profile"),
                     position=position,
                     cart_added=cart,
                     liked=liked,
@@ -798,6 +795,7 @@ class Supervisor:
                     task_id=task["id"],
                     thread_id=thread_id,
                     result="error",
+                    profile_name=state.get("last_profile"),
                     error_code=type(exc).__name__,
                     error_msg=str(exc)[:500],
                     steps=steps,
@@ -903,10 +901,7 @@ class Supervisor:
             # Не открываем следующую карточку в ту же секунду: у человека
             # между товарами есть пауза, а мгновенный рестарт — явный паттерн.
             if not self._stop.is_set() and await self.db.count_pending() > 0:
-                gap = random.uniform(
-                    settings.general.task_gap_min_sec,
-                    settings.general.task_gap_max_sec,
-                )
+                gap = 0.0
                 if gap > 0:
                     state["status"] = "pause"
                     await self._publish_thread(thread_id)
@@ -964,22 +959,10 @@ class Supervisor:
                 exclude=excluded,
             )
             if candidate is not None:
-                # Профиль жёстко привязан к прокси. Если этот прокси уже занят
-                # другим потоком, берём следующий профиль: иначе потоки встают
-                # в очередь друг за другом, хотя свободные каналы есть.
-                assigned = self._assignments.proxy_for(candidate.id, self._proxies)
-                if self._proxies.has_capacity(assigned):
-                    profile = candidate
-                    break
-                self._profiles.release(candidate)
-                if attempt == 0:
-                    await self.bus.log(
-                        thread_id,
-                        "Ждём профиль, чей прокси не занят другим потоком",
-                        "warn",
-                    )
-                await asyncio.sleep(0.5)
-                continue
+                # Прокси больше не закреплён за профилем: берём любой свободный
+                # профиль, а адрес поток получит из пула по кругу.
+                profile = candidate
+                break
             if attempt == 0:
                 await self.bus.log(
                     thread_id,
@@ -989,8 +972,8 @@ class Supervisor:
             await asyncio.sleep(1)
         if profile is None:
             raise RuntimeError(
-                "нет свободного профиля: все привязанные прокси заняты — "
-                "добавьте прокси или уменьшите число потоков"
+                "нет свободного профиля: все заняты другими потоками — "
+                "дождитесь освобождения или уменьшите число потоков"
             )
 
         try:
@@ -1028,20 +1011,13 @@ class Supervisor:
                                 f"LTESpace: доступы не обновлены — {refresh_exc}",
                                 "warn",
                             )
-                    # Профиль остаётся тем же, меняем только закреплённый прокси.
-                    failed_raw = self._assignments.get(profile.id)
-                    new_proxy = self._assignments.reassign(
-                        profile.id,
-                        self._proxies,
-                        avoid={failed_raw} if failed_raw else set(),
-                    )
-                    changed = bool(new_proxy and new_proxy.raw != failed_raw)
+                    # Прокси не закреплён за профилем: повтор берёт следующий
+                    # адрес из пула по кругу.
                     pause = random.uniform(*PROXY_RETRY_PAUSE)
                     await self.bus.log(
                         thread_id,
                         f"Сетевая ошибка прокси ({_short_error(exc)}). "
-                        f"Повторяем через {pause:.0f} с "
-                        + ("с другим прокси" if changed else "с тем же прокси (других нет)"),
+                        f"Повторяем через {pause:.0f} с",
                         "warn",
                     )
                     await asyncio.sleep(pause)
@@ -1060,28 +1036,23 @@ class Supervisor:
         state: dict[str, Any],
         profile: Any,
     ) -> tuple[int | None, int, int]:
-        """Один заход в браузер с закреплённым за профилем прокси."""
+        """Один заход в браузер: прокси берётся из пула по кругу."""
         assert self._proxies is not None and self._provider is not None
 
-        # Прокси закреплён за профилем: новый прогон = новый профиль со своим
-        # постоянным IP, а не тот же профиль с прыгающим адресом.
+        # Прокси берётся из пула по кругу, без закрепления за профилем.
         proxy = None
-        assigned = None
         if self._proxies.size:
-            assigned = self._assignments.proxy_for(profile.id, self._proxies)
-            preferred = assigned.raw if assigned is not None else None
-            proxy = self._proxies.acquire(preferred)
+            proxy = self._proxies.acquire()
         if self._proxies.size and proxy is None:
             # Нельзя молча уходить в direct: это другой IP и мгновенный антибот.
             await self.bus.log(
                 thread_id,
-                "Прокси профиля занят другим потоком, ждём освобождения",
+                "Все прокси заняты другими потоками, ждём освобождения",
                 "warn",
             )
-            preferred = assigned.raw if assigned is not None else None
             for _ in range(60):
                 await asyncio.sleep(1)
-                proxy = self._proxies.acquire(preferred)
+                proxy = self._proxies.acquire()
                 if proxy is not None:
                     break
             if proxy is None:
@@ -1155,6 +1126,7 @@ class Supervisor:
         state.update(
             {
                 "profile": profile.label,
+                "last_profile": profile.label,
                 "profile_kind": profile.kind,
                 "proxy": proxy.masked() if proxy else "direct",
                 "proxy_raw": proxy.raw if proxy else None,
@@ -1165,7 +1137,7 @@ class Supervisor:
         await self.bus.log(
             thread_id,
             f"Профиль {profile.label} (новый прогон), "
-            f"прокси {proxy.masked() if proxy else 'direct'} (закреплён за профилем)",
+            f"прокси {proxy.masked() if proxy else 'direct'}",
         )
 
         session: BrowserSession | None = None

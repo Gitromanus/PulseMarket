@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import secrets
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import JSONResponse
 
 from .api import browser as browser_api
 from .api import captcha as captcha_api
@@ -22,16 +21,16 @@ from .api import sheets as sheets_api
 from .api import system as system_api
 from .api import tasks as tasks_api
 from .api import threads as threads_api
-from .browser import fp_audit
+from .api import update as update_api
 from .browser.providers import shutdown_playwright
-from .core.config import load_settings, write_runtime
+from .core.config import write_runtime
 from .core.events import EventBus
 from .core.license import current_license
 from .core.manual import ManualManager
 from .core.proxy_check import ProxyCheckManager
 from .core.scheduler import Scheduler
 from .core.supervisor import Supervisor
-from .core.warmup import WarmupManager
+from .core.version import APP_VERSION
 from .db.database import Database
 from .sheets.sync import SyncEngine
 from .ws import router as ws_router
@@ -49,18 +48,14 @@ def create_app(port: int | None = None) -> FastAPI:
         sync = SyncEngine(db, bus)
         supervisor = Supervisor(db, bus, sync)
         manual = ManualManager(bus)
-        warmup = WarmupManager(bus)
         proxy_check = ProxyCheckManager(bus)
-        fp_audit_manager = fp_audit.FingerprintAuditManager(bus)
         scheduler = Scheduler(supervisor, db, bus)
         app.state.db = db
         app.state.bus = bus
         app.state.sup = supervisor
         app.state.sync = sync
         app.state.manual = manual
-        app.state.warmup = warmup
         app.state.proxy_check = proxy_check
-        app.state.fp_audit = fp_audit_manager
         app.state.scheduler = scheduler
         app.state.port = port
         info = write_runtime(port)
@@ -94,40 +89,13 @@ def create_app(port: int | None = None) -> FastAPI:
             await sync.stop()
             if supervisor.state == "running":
                 await supervisor.stop()
-            await warmup.stop()
             await proxy_check.stop()
-            await fp_audit_manager.stop()
             await manual.close_all()
             await shutdown_playwright()
             await db.close()
 
-    app = FastAPI(title="PulseMarket", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="PulseMarket", version=APP_VERSION, lifespan=lifespan)
     app.state.token = secrets.token_urlsafe(24)
-
-    @app.get("/fp-audit", response_class=HTMLResponse, include_in_schema=False)
-    async def fp_audit_page() -> HTMLResponse:
-        """Страница для профиля: грузит агент Fingerprint и кладёт результат в DOM.
-
-        Без токена: страницу открывает браузер профиля, а не UI; наружу порт не
-        публикуется (бэкенд слушает 127.0.0.1), ключ всё равно публичный.
-        """
-        return HTMLResponse(fp_audit.page_html(load_settings().fingerprint.api_key))
-
-    @app.get("/fp-audit/agent.js", include_in_schema=False)
-    async def fp_audit_agent() -> Response:
-        """Локальная копия агента Fingerprint (прокси часто блокируют CDN)."""
-        js = await asyncio.to_thread(
-            fp_audit.agent_bundle, load_settings().fingerprint.api_key
-        )
-        if not js:
-            return JSONResponse(
-                {"error": "fingerprint agent unavailable"}, status_code=503
-            )
-        return Response(
-            js,
-            media_type="text/javascript",
-            headers={"cache-control": "public, max-age=86400"},
-        )
 
     @app.middleware("http")
     async def require_token(request: Request, call_next):
@@ -149,5 +117,6 @@ def create_app(port: int | None = None) -> FastAPI:
     app.include_router(ltespace_api.router)
     app.include_router(captcha_api.router)
     app.include_router(report_api.router)
+    app.include_router(update_api.router)
     app.include_router(ws_router)
     return app

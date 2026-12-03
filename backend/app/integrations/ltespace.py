@@ -285,33 +285,12 @@ def sync_proxies(
         save_settings(settings)
         changed = True
 
-    # Закрепления старых прокси больше не существуют в новом пуле — сразу
-    # раскладываем такие профили по актуальным каналам, не дожидаясь кнопки.
-    pinned = 0
-    active = 0
-    try:
-        from ..browser.profiles import ProfileStore
-        from ..browser.proxies import ProxyAssignments, ProxyPool
-
-        pool = ProxyPool(str(target))
-        assignments = ProxyAssignments()
-        profiles = ProfileStore(settings).list("active")
-        active = len(profiles)
-        for profile in profiles:
-            if pool.find(assignments.get(profile.id)) is None:
-                assignments.proxy_for(profile.id, pool)
-                pinned += 1
-    except Exception:  # noqa: BLE001 — закрепление не должно ломать синхронизацию
-        pass
-
     return {
         "ok": True,
         "file": str(target),
         "written": len(lines),
         "skipped": skipped,
         "settings_changed": changed,
-        "pinned": pinned,
-        "profiles": active,
         "proxies": [mask_item(item) for item in items],
     }
 

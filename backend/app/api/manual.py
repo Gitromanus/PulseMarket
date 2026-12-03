@@ -86,6 +86,8 @@ async def preview(profile_path: str | None = None, proxy: str | None = None) -> 
 async def profiles() -> dict:
     store = ProfileStore(load_settings())
     return {
-        kind: [{"name": profile.label, "path": str(profile.folder)} for profile in store.list(kind)]
-        for kind in ("active", "done", "noauth")
+        "active": [
+            {"name": profile.label, "path": str(profile.folder)}
+            for profile in store.list("active")
+        ]
     }

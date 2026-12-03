@@ -42,7 +42,7 @@ from ..integrations.ltespace import timezone_for_proxy
 from . import win_window
 from .profiles import Profile, ProfileStore
 from .providers import BrowserProvider, build_provider
-from .proxies import Proxy, ProxyAssignments, ProxyPool
+from .proxies import Proxy, ProxyPool
 from .session import BrowserSession
 
 STORE_VERSION = 1
@@ -700,7 +700,6 @@ class FingerprintAuditManager:
         provider: BrowserProvider | None = None
         pool = ProxyPool(settings.general.proxies_file or None)
         pool.max_per_proxy = max(1, int(settings.general.proxy_max_threads))
-        assignments = ProxyAssignments()
         url = base_url.rstrip("/") + "/fp-audit"
         try:
             # Агент отдаётся локально: прокси часто блокируют fpjscdn.net, а
@@ -732,8 +731,7 @@ class FingerprintAuditManager:
                 proxy = None
                 acquired = None
                 if pool.size:
-                    assigned = assignments.proxy_for(profile.id, pool)
-                    acquired = pool.acquire(assigned.raw if assigned is not None else None)
+                    acquired = pool.acquire()
                     if acquired is None:
                         self._state["failed"] += 1
                         self._state["current"] = None

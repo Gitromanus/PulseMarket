@@ -5,6 +5,8 @@ declare global {
     pf: {
       info: () => Promise<AppInfo>;
       pickExcel: () => Promise<string | null>;
+      pickFolder: (current?: string) => Promise<string | null>;
+      openExternal: (url: string) => Promise<boolean>;
     };
   }
 }

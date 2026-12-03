@@ -113,22 +113,18 @@ def format_fingerprint(
     color_depth = _text(data.get("colorDepth"))
     memory = _text(data.get("memory"))
     memory_text = f"{memory} ГБ" if memory != "—" else "—"
-    lines = [
-        f"Отпечаток {label} ({engine}): экран {screen} "
-        f"(доступно {avail}), окно {viewport} @{_dpr(data.get('dpr'))}, "
-        f"цвет {color_depth} бит",
-        f"Отпечаток {label} ({engine}): ядра {_text(data.get('cores'))}, "
-        f"память {memory_text}, "
+    parts = [
+        f"экран {screen} (доступно {avail}), окно {viewport} "
+        f"@{_dpr(data.get('dpr'))}, цвет {color_depth} бит",
+        f"ядра {_text(data.get('cores'))}, память {memory_text}, "
         f"GPU {_gpu_text(data.get('gpu'))}",
-        f"Отпечаток {label} ({engine}): язык {_text(data.get('language'))}, "
-        f"пояс {_text(data.get('timezone'))}, "
-        f"платформа {_text(data.get('platform'))}, "
-        f"touch {_text(data.get('touch'))}",
+        f"язык {_text(data.get('language'))}, пояс {_text(data.get('timezone'))}, "
+        f"платформа {_text(data.get('platform'))}, touch {_text(data.get('touch'))}",
     ]
     ua = _text(data.get("ua"))
     if ua != "—":
-        lines.append(f"Отпечаток {label} ({engine}): UA {ua}")
-    return lines
+        parts.append(f"UA {ua}")
+    return [f"Отпечаток {label} ({engine}): " + " · ".join(parts)]
 
 
 async def fingerprint_lines(session: BrowserSession) -> list[str]:

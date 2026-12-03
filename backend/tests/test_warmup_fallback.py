@@ -10,7 +10,6 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.browser.profiles import Profile  # noqa: E402
-from app.browser.proxies import ProxyAssignments  # noqa: E402
 from app.core import warmup  # noqa: E402
 from app.core.config import AppSettings  # noqa: E402
 from app.core.events import EventBus  # noqa: E402
@@ -48,7 +47,6 @@ def test_blocked_proxy_falls_back(tmp_path: Path, monkeypatch) -> None:
 
     profile = Profile(folder=tmp_path / "p1", kind="active", id="profile-01")
     profile.folder.mkdir()
-    ProxyAssignments().set(profile.id, RAW1)
 
     provider = FakeProvider()
     monkeypatch.setattr(warmup, "build_provider", lambda browser: provider)
@@ -72,8 +70,11 @@ def test_blocked_proxy_falls_back(tmp_path: Path, monkeypatch) -> None:
     asyncio.run(manager._run(settings, [profile]))
 
     status = manager.status()
-    assert provider.opened == [RAW1, RAW2]
+    # Прокси не закреплён за профилем: первый заход берёт любой из пула,
+    # а после блока прогрев переключается на второй (другой) адрес.
+    assert len(provider.opened) == 2
+    assert set(provider.opened) == {RAW1, RAW2}
+    assert provider.opened[0] != provider.opened[1]
     assert provider.closed == 2
-    assert ProxyAssignments().get(profile.id) == RAW2
     assert status["done"] == 1
     assert status["failed"] == 0

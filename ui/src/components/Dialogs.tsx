@@ -145,7 +145,6 @@ export function ReportPanel({ api, onNotice }: { api: ApiClient; onNotice: (text
       </Section>
       <Section title="Ресурсы">
         <Row label="Открытых потоков" value={report.sessions.threads} />
-        <Row label="Ручных сессий" value={report.sessions.manual} />
         <Row label="Процессов Chromium" value={`${report.processes.chromium} · ${report.processes.chromium_mb} МБ`} />
         <Row label="Память ядра" value={`${report.processes.backend_mb} МБ`} />
         <Row label="База данных" value={`${report.disk.db_mb} МБ`} />
@@ -156,9 +155,7 @@ export function ReportPanel({ api, onNotice }: { api: ApiClient; onNotice: (text
       </Section>
       <Section title="Профили и прокси">
         <Row label="Активные" value={report.profiles.active} />
-        <Row label="Отработанные" value={report.profiles.done} />
-        <Row label="Безакки" value={report.profiles.noauth} />
-        <Row label="Прокси в файле" value={`${report.proxies.total} · невалидных ${report.proxies.invalid}`} />
+        <Row label="Прокси в пуле" value={`${report.proxies.total} · невалидных ${report.proxies.invalid}`} />
       </Section>
       <button className="btn" onClick={() => void load()} type="button">
         Обновить

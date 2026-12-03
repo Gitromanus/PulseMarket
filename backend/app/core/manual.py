@@ -13,9 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from ..browser.fp_report import log_fingerprint
-from ..browser.profiles import Profile, ProfileStore
+from ..browser.profiles import Profile
 from ..browser.providers import BrowserProvider, build_provider
-from ..browser.proxies import Proxy, ProxyAssignments, ProxyPool, parse_proxy
+from ..browser.proxies import Proxy, ProxyPool, parse_proxy
 from ..browser.session import BrowserSession
 from ..core.config import AppSettings
 from ..core.events import EventBus
@@ -57,22 +57,21 @@ class ManualManager:
     def _resolve_profile(
         self, settings: AppSettings, profile_path: str | None, busy_paths: set[str]
     ) -> Profile:
-        if profile_path:
-            folder = Path(profile_path)
-            if not folder.exists():
-                raise FileNotFoundError(f"папка профиля не найдена: {folder}")
-            if str(folder).lower() in {p.lower() for p in busy_paths}:
-                raise RuntimeError("профиль занят потоком прогона")
-            return Profile(folder=folder, kind="manual", id=folder.name)
-        return ProfileStore(settings).create_ephemeral()
+        if not profile_path:
+            raise RuntimeError("Выберите активный профиль для ручного запуска")
+        folder = Path(profile_path)
+        if not folder.exists():
+            raise FileNotFoundError(f"папка профиля не найдена: {folder}")
+        if str(folder).lower() in {p.lower() for p in busy_paths}:
+            raise RuntimeError("профиль занят потоком прогона")
+        return Profile(folder=folder, kind="manual", id=folder.name)
 
     def _settings_proxy(self, settings: AppSettings, profile: Profile) -> Proxy | None:
-        """Прокси из настроек: закреплённый за профилем или первый в списке."""
+        """Прокси из настроек: первый в списке пула."""
         pool = ProxyPool(settings.general.proxies_file or None)
         if not pool.size:
             return None
-        pinned = ProxyAssignments().get(profile.id)
-        return pool.find(pinned) or pool.items[0]
+        return pool.items[0]
 
     async def start(
         self,

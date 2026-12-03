@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, type OpenDialogOptions } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, shell, type OpenDialogOptions } from "electron";
 import { spawn, ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
@@ -142,6 +142,7 @@ function createWindow(): void {
     minHeight: 700,
     backgroundColor: "#0d1117",
     title: "PulseMarket",
+    icon: path.join(__dirname, "..", "dist", "logo.png"),
     show: false,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
@@ -227,6 +228,14 @@ async function bootstrap(): Promise<void> {
     wsUrl: `ws://127.0.0.1:${runtimeInfo?.port ?? port}/ws?token=${runtimeInfo?.token ?? ""}`,
   }));
 
+  ipcMain.handle("app:open-external", (_event, url: string) => {
+    if (typeof url === "string" && /^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+      return true;
+    }
+    return false;
+  });
+
   ipcMain.handle("dialog:pick-excel", async () => {
     const options: OpenDialogOptions = {
       title: "Выберите файл Excel",
@@ -235,6 +244,18 @@ async function bootstrap(): Promise<void> {
         { name: "Excel", extensions: ["xlsx", "xlsm"] },
         { name: "Все файлы", extensions: ["*"] },
       ],
+    };
+    const result = mainWindow
+      ? await dialog.showOpenDialog(mainWindow, options)
+      : await dialog.showOpenDialog(options);
+    return result.canceled ? null : (result.filePaths[0] ?? null);
+  });
+
+  ipcMain.handle("dialog:pick-folder", async (_event, current?: string) => {
+    const options: OpenDialogOptions = {
+      title: "Выберите папку",
+      properties: ["openDirectory", "createDirectory"],
+      defaultPath: typeof current === "string" && current ? current : undefined,
     };
     const result = mainWindow
       ? await dialog.showOpenDialog(mainWindow, options)

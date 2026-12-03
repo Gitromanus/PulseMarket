@@ -159,6 +159,31 @@ select:focus {
   color: var(--muted);
 }
 
+.version-pill {
+  padding: 4px 10px;
+  border-radius: 20px;
+  font-size: 11px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.update-pill {
+  padding: 4px 10px;
+  border-radius: 20px;
+  border: 1px solid rgba(94, 234, 212, 0.55);
+  background: rgba(94, 234, 212, 0.12);
+  color: #5eead4;
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.update-pill:hover {
+  background: rgba(94, 234, 212, 0.2);
+}
+
 .state-running {
   color: var(--green);
   border-color: rgba(63, 185, 80, 0.4);
@@ -2124,4 +2149,165 @@ option {
 }
 .tasks-page tbody tr.row-active.row-open > td {
   background: rgba(251, 191, 36, 0.24);
+}
+
+/* Compact thread cards: info on top, browser below, horizontal scroll for many. */
+.content--full .worker .threads {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 10px;
+  height: 226px;
+  max-height: 226px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 8px;
+  scrollbar-gutter: stable;
+}
+.content--full .worker .thread-card {
+  flex: 0 0 200px;
+  height: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.thread-profile {
+  margin-left: auto;
+  margin-right: 7px;
+  max-width: 78px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--muted);
+}
+.content--full .worker .thread-head {
+  padding: 9px 10px;
+}
+.content--full .worker .thread-title {
+  font-size: 12px;
+}
+.content--full .worker .thread-main {
+  flex: 1 1 auto;
+  min-height: 0;
+  flex-direction: column;
+  align-items: stretch;
+}
+.content--full .worker .thread-main .thread-body {
+  flex: 1 1 auto;
+  justify-content: center;
+  padding: 6px 10px;
+  gap: 3px;
+}
+.content--full .worker .thread-main .thread-row {
+  gap: 6px;
+  font-size: 11px;
+}
+.content--full .worker .thread-main .thread-row b {
+  max-width: 58%;
+  font-size: 11px;
+}
+.content--full .worker .thread-main .browser-preview {
+  flex: 0 0 92px;
+  width: 100%;
+  min-height: 0;
+  border-left: 0;
+  border-top: 1px solid var(--border);
+}
+.content--full .worker .thread-main .browser-preview img,
+.content--full .worker .thread-main .browser-preview-empty {
+  height: 100%;
+  min-height: 0;
+}
+.content--full .worker .threads::-webkit-scrollbar {
+  height: 8px;
+}
+.content--full .worker .threads::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.42);
+  border-radius: 99px;
+}
+
+/* ---------- Sidebar / brand ---------- */
+.sidebar {
+  transition: flex-basis 180ms ease, padding 180ms ease;
+}
+.brand--button {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.brand__text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.brand__name {
+  font-size: 15px;
+  letter-spacing: 0.04em;
+}
+.brand__mark {
+  background: radial-gradient(circle at 28% 20%, #a78bfa 0, #7c6cff 42%, #22d3ee 135%);
+  box-shadow: 0 8px 28px rgba(124, 108, 255, 0.4);
+}
+.side__foot {
+  margin-top: auto;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.side__version {
+  font-size: 12px;
+  font-weight: 650;
+}
+.side__version-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.beta-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(94, 234, 212, 0.5);
+  background: rgba(94, 234, 212, 0.12);
+  color: #5eead4;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+.app--collapsed .sidebar {
+  flex: 0 0 76px;
+  padding: 18px 10px;
+  align-items: center;
+}
+.app--collapsed .brand {
+  justify-content: center;
+  padding: 0;
+  width: 100%;
+}
+.app--collapsed .brand__text,
+.app--collapsed .nav__cap,
+.app--collapsed .nav-btn span,
+.app--collapsed .side__foot {
+  display: none;
+}
+.app--collapsed .nav--side {
+  width: 100%;
+  align-items: center;
+}
+.app--collapsed .nav-btn {
+  justify-content: center;
+  padding: 10px;
+  width: 100%;
+}
+.app--collapsed .brand__mark {
+  width: 40px;
+  height: 40px;
 }

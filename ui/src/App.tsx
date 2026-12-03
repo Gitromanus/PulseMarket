@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiClient } from "./api";
-import type { AppInfo, LogEvent, Settings, Stats, SyncState, ThreadState } from "./types";
+import type { AppInfo, LogEvent, Settings, Stats, SyncState, ThreadState, UpdateStatus } from "./types";
 import WorkerPage from "./pages/WorkerPage";
 import SettingsPage from "./pages/SettingsPage";
 import ManualPage from "./pages/ManualPage";
@@ -9,12 +9,12 @@ import TasksPage from "./pages/TasksPage";
 
 const MAX_LOGS = 2000;
 
-type Tab = "worker" | "tasks" | "settings" | "manual" | "license";
+type Tab = "worker" | "tasks" | "manual" | "settings" | "license";
 
 const TITLES: Record<Tab, string> = {
   worker: "Рабочее окно",
   tasks: "Задания",
-  manual: "Ручной режим",
+  manual: "Ручной запуск",
   settings: "Настройки",
   license: "Лицензия",
 };
@@ -34,7 +34,7 @@ const ICONS: Record<Tab, JSX.Element> = {
     </svg>
   ),
   manual: (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
       <path d="M4 12.5 8.5 17 20 5.5" />
     </svg>
   ),
@@ -64,6 +64,10 @@ export default function App() {
   const [threads, setThreads] = useState<ThreadState[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [sync, setSync] = useState<SyncState | null>(null);
+  const [update, setUpdate] = useState<UpdateStatus | null>(null);
+  const [collapsed, setCollapsed] = useState(
+    () => window.localStorage.getItem("pulsemarket.sidebar.collapsed") === "1",
+  );
   const [notice, setNotice] = useState("");
   const apiRef = useRef<ApiClient | null>(null);
   const noticeTimer = useRef<number | undefined>(undefined);
@@ -73,6 +77,10 @@ export default function App() {
     window.clearTimeout(noticeTimer.current);
     noticeTimer.current = window.setTimeout(() => setNotice(""), 6000);
   }, []);
+
+  useEffect(() => {
+    window.localStorage.setItem("pulsemarket.sidebar.collapsed", collapsed ? "1" : "0");
+  }, [collapsed]);
 
   const refresh = useCallback(async () => {
     const api = apiRef.current;
@@ -108,6 +116,25 @@ export default function App() {
       alive = false;
     };
   }, [refresh]);
+
+  useEffect(() => {
+    if (!info) return;
+    let alive = true;
+    const load = async () => {
+      try {
+        const next = await apiRef.current!.get<UpdateStatus>("/api/update");
+        if (alive) setUpdate(next);
+      } catch {
+        /* проверка обновлений не должна мешать работе */
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 30 * 60 * 1000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [info]);
 
   useEffect(() => {
     if (!info) return;
@@ -233,23 +260,28 @@ export default function App() {
   const percent = stats?.progress_percent ?? 0;
 
   return (
-    <div className="app app--shell">
+    <div className={`app app--shell${collapsed ? " app--collapsed" : ""}`}>
       <div className="bg" />
       <div className="grain" />
 
       <aside className="sidebar">
-        <div className="brand">
-          <div className="brand__mark">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M12 3 3 8.5 12 14l9-5.5L12 3Z" />
-              <path d="M3 15.5 12 21l9-5.5" />
+        <button
+          className="brand brand--button"
+          type="button"
+          onClick={() => setCollapsed((value) => !value)}
+          title={collapsed ? "Развернуть боковую панель" : "Свернуть боковую панель"}
+        >
+          <span className="brand__mark">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M3 12h4.2l2.3-5.7L13.6 18l2.5-6H21" />
+              <circle cx="21" cy="12" r="1.35" fill="currentColor" stroke="none" />
             </svg>
-          </div>
-          <div>
-            <div className="brand__name">PULSEMARKET</div>
-            <div className="brand__sub">Ozon · поведение</div>
-          </div>
-        </div>
+          </span>
+          <span className="brand__text">
+            <span className="brand__name">PulseMarket</span>
+            <span className="brand__sub">Ozon · поведение</span>
+          </span>
+        </button>
 
         <nav className="nav nav--side">
           <div className="nav__cap">Работа</div>
@@ -258,6 +290,7 @@ export default function App() {
               key={key}
               className={tab === key ? "nav-btn active" : "nav-btn"}
               onClick={() => setTab(key)}
+              title={TITLES[key]}
             >
               {ICONS[key]}
               <span>{TITLES[key]}</span>
@@ -269,6 +302,7 @@ export default function App() {
               key={key}
               className={tab === key ? "nav-btn active" : "nav-btn"}
               onClick={() => setTab(key)}
+              title={TITLES[key]}
             >
               {ICONS[key]}
               <span>{TITLES[key]}</span>
@@ -276,18 +310,10 @@ export default function App() {
           ))}
         </nav>
 
-        <div className="side__card">
-          <b>{stateLabel}</b>
-          <span>
-            Потоки <b>{stats?.threads_active ?? 0}</b> · очередь <b>{stats?.pending ?? 0}</b>
-          </span>
-          <div className="side__progress">
-            <i style={{ width: `${percent}%` }} />
-          </div>
-          <div className="side__pct">
-            {stats?.runs_target
-              ? `${stats.runs_done ?? 0} / ${stats.runs_target} прогонов · ${percent}%`
-              : "очередь пуста"}
+        <div className="side__foot">
+          <div className="side__version">PulseMarket</div>
+          <div className="side__version-sub">
+            <span className="beta-badge">BETA</span> v{update?.current ?? "0.1.0-beta.1"}
           </div>
         </div>
       </aside>
@@ -300,6 +326,22 @@ export default function App() {
             <b>{TITLES[tab]}</b>
           </div>
           <div className="topbar__sp" />
+          {update?.available && (
+            <button
+              className="update-pill"
+              type="button"
+              title={update.notes ?? `Доступна версия ${update.latest}`}
+              onClick={() => {
+                if (update.download_url) {
+                  void window.pf.openExternal(update.download_url);
+                } else {
+                  showNotice("Доступно обновление, но ссылка на скачивание не указана");
+                }
+              }}
+            >
+              Обновление {update.latest}
+            </button>
+          )}
           <span className={`state-pill state-${stats?.run_state ?? "idle"}`}>{stateLabel}</span>
           <span className="head-metric">
             Потоки <b>{stats?.threads_active ?? 0}</b>

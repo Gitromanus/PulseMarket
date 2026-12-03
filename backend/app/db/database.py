@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS runs (
   task_id     INTEGER REFERENCES tasks(id),
   thread_id   INTEGER,
   profile_id  INTEGER,
+  profile_name TEXT,
   started_at  TEXT,
   finished_at TEXT,
   result      TEXT,
@@ -133,6 +134,10 @@ class Database:
             await self.conn.execute("ALTER TABLE tasks ADD COLUMN url TEXT")
         if "source" not in columns:
             await self.conn.execute("ALTER TABLE tasks ADD COLUMN source TEXT")
+        cur = await self.conn.execute("PRAGMA table_info(runs)")
+        run_columns = {row["name"] for row in await cur.fetchall()}
+        if "profile_name" not in run_columns:
+            await self.conn.execute("ALTER TABLE runs ADD COLUMN profile_name TEXT")
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -523,6 +528,7 @@ class Database:
         task_id: int | None,
         thread_id: int | None,
         result: str,
+        profile_name: str | None = None,
         position: int | None = None,
         cart_added: int = 0,
         liked: int = 0,
@@ -534,15 +540,17 @@ class Database:
         async with self._lock:
             await self.conn.execute(
                 """
-                INSERT INTO runs (task_id, thread_id, started_at, finished_at, result,
+                INSERT INTO runs (task_id, thread_id, profile_name, started_at, finished_at, result,
                                   position, cart_added, liked, error_code, error_msg, steps_json)
-                VALUES (:task_id, :thread_id, COALESCE(:started_at, datetime('now', 'localtime')),
+                VALUES (:task_id, :thread_id, :profile_name,
+                        COALESCE(:started_at, datetime('now', 'localtime')),
                         datetime('now', 'localtime'), :result,
                         :position, :cart, :liked, :error_code, :error_msg, :steps)
                 """,
                 {
                     "task_id": task_id,
                     "thread_id": thread_id,
+                    "profile_name": profile_name,
                     "started_at": started_at,
                     "result": result,
                     "position": position,
@@ -567,6 +575,26 @@ class Database:
         )
         return {key: int((row or {}).get(key) or 0) for key in ("total", "ok", "errors", "today")}
 
+    async def profile_runs_summary(self) -> dict[str, int]:
+        """Сколько прогонов было на каждом профиле (по имени папки)."""
+        rows = await self.fetchall(
+            "SELECT profile_name, COUNT(*) AS runs FROM runs "
+            "WHERE profile_name IS NOT NULL AND profile_name <> '' "
+            "GROUP BY profile_name"
+        )
+        return {str(row["profile_name"]): int(row["runs"] or 0) for row in rows}
+
+    async def profile_runs(self, profile_name: str, limit: int = 200) -> list[dict[str, Any]]:
+        """История прогонов одного профиля для раскрывающейся таблицы."""
+        rows = await self.fetchall(
+            "SELECT r.id, r.result, r.position, r.cart_added, r.liked, "
+            "r.started_at, r.finished_at, r.error_msg, "
+            "t.sku, t.query, t.marketplace "
+            "FROM runs r LEFT JOIN tasks t ON t.id = r.task_id "
+            "WHERE r.profile_name = ? ORDER BY r.id DESC LIMIT ?",
+            (profile_name, limit),
+        )
+        return rows
     async def recent_runs(self, limit: int = 100) -> list[dict[str, Any]]:
         cur = await self.conn.execute(
             """

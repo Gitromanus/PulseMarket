@@ -86,7 +86,7 @@ cmd /c mklink /J "%APPDATA%\pf-automation\profiles\noauth\auto-0001\camoufox" "D
 Не путайте это с кэшем движка `%LOCALAPPDATA%\camoufox` (~1.3 ГБ, см.
 раздел «Установка»): `camoufox_dir` отвечает только за данные профилей.
 
-Прокси закрепляется за профилем в `profile_proxies.json`; при блокировке
+Прокси берутся из пула по кругу, без закрепления за профилем; при блокировке
 прогрев сам берёт следующий адрес из пула (см. `docs/09-shardbrowser.md`,
 раздел про fallback).
 

@@ -82,7 +82,7 @@ class BrowserProvider(Protocol):
 - `app/browser/fingerprints.py` — стабильный device-отпечаток профиля: экран/viewport/DPR, ядра/память, WebGL vendor/renderer и индивидуальный seed для canvas/audio/шрифтового шума. Хранится в `fingerprints.json`, переживает перезапуски. Аудит: `GET /api/browser/fingerprints`.
 - `app/browser/providers.py` — `VanillaProvider` (persistent context, локаль, **часовой пояс от города прокси** (LTESpace city → IANA), прокси, WebRTC только через прокси, `--disable-blink-features=AutomationControlled`, `ignore_default_args=["--enable-automation"]`, **нативный UA и Google Chrome через `channel=auto`**). Отпечаток внедряется init-скриптом контекста (`add_init_script`) + CDP-эмуляцией ядер/памяти: patchright принимает `Page.addScriptToEvaluateOnNewDocument`, но в main world его не отдаёт; `page.evaluate` выполняется в изолированном мире. `CdpProvider` (`connect_over_cdp`, не закрывает чужой браузер), `CamoufoxProvider` (явная ошибка «не подключён»). `PF_ENGINE=patchright` — движок без CDP-следов.
 - `app/browser/profiles.py` — `active`/`done`/`noauth`, выбор по проценту из настроек, эфемерные профили `auto-ММДД-ЧЧММСС-xxxxxx`, учёт занятых папок.
-- `app/browser/proxies.py` — разбор `socks5://user:pass@host:port`, выдача/возврат, счётчик невалидных строк.
+- `app/browser/proxies.py` — разбор `socks5://user:pass@host:port`, выдача по кругу/возврат, счётчик невалидных строк.
 - `app/browser/session.py` — `refresh_window()`, `set_visible()`, фактическое состояние окна из Win32.
 - Проверка: `POST /api/browser/check`, `GET /api/browser/status`, `GET /api/browser/fingerprints`, тест `tests/test_browser.py`.
 

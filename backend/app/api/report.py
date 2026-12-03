@@ -87,7 +87,6 @@ def _chromium_memory() -> tuple[int, float]:
 async def report(request: Request) -> dict:
     db = request.app.state.db
     sup = request.app.state.sup
-    manual = request.app.state.manual
     settings = load_settings()
 
     tasks = await db.counts()
@@ -106,7 +105,7 @@ async def report(request: Request) -> dict:
         "runs": runs,
         "profiles": profiles,
         "proxies": proxies,
-        "sessions": {"threads": len(sup.sessions), "manual": len(manual.items)},
+        "sessions": {"threads": len(sup.sessions)},
         "processes": {
             "chromium": chrome_count,
             "chromium_mb": chrome_mb,

@@ -160,8 +160,6 @@ class ProfileStore:
         return {
             "active": len(active),
             "new": sum(1 for profile in active if profile.is_new),
-            "done": len(self.list("done")),
-            "noauth": len(self.list("noauth")),
             "busy": len(self._busy),
-            "dirs": {kind: str(path) if path else "" for kind, path in self.dirs.items()},
+            "dirs": {"active": str(self.dirs["active"]) if self.dirs["active"] else ""},
         }

@@ -28,7 +28,7 @@ from ..browser import win_window
 from ..browser.fp_report import log_fingerprint
 from ..browser.profiles import Profile, ProfileStore
 from ..browser.providers import BrowserProvider, build_provider
-from ..browser.proxies import Proxy, ProxyAssignments, ProxyPool
+from ..browser.proxies import Proxy, ProxyPool
 from ..browser.session import BrowserSession
 from ..core.config import AppSettings, app_data_dir
 from ..core.events import EventBus
@@ -241,7 +241,6 @@ class WarmupManager:
         provider: BrowserProvider | None = None
         pool = ProxyPool(settings.general.proxies_file or None)
         pool.max_per_proxy = max(1, int(settings.general.proxy_max_threads))
-        assignments = ProxyAssignments()
         blocked_raws: set[str] = set()
         max_attempts = max(2, pool.size + 1)
         active: set[str] = set()
@@ -281,7 +280,6 @@ class WarmupManager:
                             settings,
                             provider,
                             pool,
-                            assignments,
                             blocked_raws,
                             max_attempts,
                         )
@@ -342,33 +340,25 @@ class WarmupManager:
         settings: AppSettings,
         provider: BrowserProvider,
         pool: ProxyPool,
-        assignments: ProxyAssignments,
         blocked_raws: set[str],
         max_attempts: int,
     ) -> tuple[bool, str]:
         """Один профиль: прокси → браузер → прогулка по Ozon → закрытие."""
         proxy: Proxy | None = None
         session: BrowserSession | None = None
-        assigned = None
         detail = ""
         try:
             if pool.size:
-                assigned = assignments.proxy_for(profile.id, pool)
-                desired = assigned.raw if assigned is not None else None
-                if desired in blocked_raws:
-                    desired = None
-                proxy = pool.acquire(desired)
-                if proxy is None or proxy.raw in blocked_raws:
-                    if proxy is not None:
-                        pool.release(proxy)
-                    proxy = None
-                    for candidate in pool.items:
-                        if candidate.raw in blocked_raws:
-                            continue
-                        acquired = pool.acquire(candidate.raw)
-                        if acquired is not None:
-                            proxy = acquired
-                            break
+                # Прокси берётся из пула по кругу, без закрепления за профилем.
+                for _ in range(len(pool.items) + 1):
+                    acquired = pool.acquire()
+                    if acquired is None:
+                        break
+                    if acquired.raw in blocked_raws:
+                        pool.release(acquired)
+                        continue
+                    proxy = acquired
+                    break
                 if proxy is None:
                     await self.bus.log(
                         None,
@@ -377,9 +367,6 @@ class WarmupManager:
                         "warn",
                     )
                     return False, ""
-            if assigned is not None and proxy is not None and proxy.raw != assigned.raw:
-                # Закреплённый адрес заблокирован — запоминаем рабочий.
-                assignments.set(profile.id, proxy.raw)
 
             attempt = 0
             while True:
@@ -449,11 +436,13 @@ class WarmupManager:
                     for candidate in pool.items:
                         if candidate.raw in blocked_raws:
                             continue
-                        acquired = pool.acquire(candidate.raw)
+                        acquired = pool.acquire()
                         if acquired is None:
                             continue
+                        if acquired.raw in blocked_raws:
+                            pool.release(acquired)
+                            continue
                         proxy = acquired
-                        assignments.set(profile.id, proxy.raw)
                         await self.bus.log(
                             None,
                             f"Прогрев {profile.label}: прокси {blocked_label} "

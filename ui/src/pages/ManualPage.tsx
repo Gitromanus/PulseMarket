@@ -7,12 +7,6 @@ type Props = {
   onNotice: (text: string) => void;
 };
 
-const KIND_LABEL: Record<string, string> = {
-  active: "Активные (аккаунты)",
-  done: "Отработанные",
-  noauth: "Без авторизации",
-};
-
 export default function ManualPage({ api, onNotice }: Props) {
   const [profiles, setProfiles] = useState<ProfileLists | null>(null);
   const [items, setItems] = useState<ManualItem[]>([]);
@@ -28,10 +22,13 @@ export default function ManualPage({ api, onNotice }: Props) {
       ]);
       setProfiles(nextProfiles);
       setItems(nextItems.items);
+      if (!profilePath && nextProfiles.active.length) {
+        setProfilePath(nextProfiles.active[0].path);
+      }
     } catch {
       /* панель обновится на следующем тике */
     }
-  }, [api]);
+  }, [api, profilePath]);
 
   useEffect(() => {
     void refresh();
@@ -40,10 +37,14 @@ export default function ManualPage({ api, onNotice }: Props) {
   }, [refresh]);
 
   const start = async () => {
+    if (!profilePath) {
+      onNotice("Выберите активный профиль");
+      return;
+    }
     setBusy(true);
     try {
       const result = await api.post<{ ok: boolean; error?: string }>("/api/manual/start", {
-        profile_path: profilePath || null,
+        profile_path: profilePath,
         url: url || null,
       });
       onNotice(result.ok ? "Браузер открыт — можно оформлять заказ" : (result.error ?? "Не удалось открыть"));
@@ -100,31 +101,26 @@ export default function ManualPage({ api, onNotice }: Props) {
           <legend>Открыть браузер для выкупа</legend>
           <Field label="Профиль">
             <select value={profilePath} onChange={(event) => setProfilePath(event.target.value)}>
-              <option value="">Новый безакк (временная папка)</option>
-              {profiles &&
-                (Object.keys(KIND_LABEL) as Array<keyof ProfileLists>).map((kind) =>
-                  profiles[kind].length ? (
-                    <optgroup key={kind} label={KIND_LABEL[kind]}>
-                      {profiles[kind].map((entry) => (
-                        <option key={entry.path} value={entry.path}>
-                          {entry.name}
-                        </option>
-                      ))}
-                    </optgroup>
-                  ) : null,
-                )}
+              {profiles?.active.length ? (
+                profiles.active.map((entry) => (
+                  <option key={entry.path} value={entry.path}>
+                    {entry.name}
+                  </option>
+                ))
+              ) : (
+                <option value="">Нет активных профилей</option>
+              )}
             </select>
           </Field>
           <Field label="Стартовая страница">
             <input value={url} onChange={(event) => setUrl(event.target.value)} />
           </Field>
-          <button className="btn primary" onClick={start} disabled={busy} type="button">
+          <button className="btn primary" onClick={start} disabled={busy || !profilePath} type="button">
             {busy ? "Открываем…" : "Открыть браузер"}
           </button>
           <div className="field-hint">
-            Прокси берётся из настроек: закреплённый за профилем или первый из списка.
-            Откройте корзину профиля, оформите заказ вручную и закройте сессию. Профиль, занятый
-            потоком прогона, открыть нельзя.
+            Прокси берётся из пула LTESpace автоматически. Откройте корзину профиля, оформите
+            заказ вручную и закройте сессию. Профиль, занятый потоком прогона, открыть нельзя.
           </div>
         </fieldset>
       </div>
@@ -145,10 +141,6 @@ export default function ManualPage({ api, onNotice }: Props) {
                   <span className="mono muted">#{item.id}</span>
                 </div>
                 <div className="thread-body">
-                  <div className="thread-row">
-                    <span>Профиль</span>
-                    <b title={item.profile_kind}>{item.profile_kind}</b>
-                  </div>
                   <div className="thread-row">
                     <span>Прокси</span>
                     <b title={item.proxy}>{item.proxy}</b>
